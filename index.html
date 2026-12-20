@@ -1,0 +1,160 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1,maximum-scale=1,user-scalable=no,viewport-fit=cover">
+<meta name="theme-color" content="#070a10">
+<meta name="description" content="GifsLab — Smart Loop GIF Studio with modern Spatiotemporal GIF89a Codec, zoomable timeline, editor, compressor, camera and converters.">
+<title>GifsLab — Smart Loop GIF Studio</title>
+<link rel="icon" type="image/png" href="favicon.png">
+<link rel="apple-touch-icon" href="favicon.png">
+<link rel="manifest" href="server/manifest.json">
+<link rel="stylesheet" href="style.css">
+</head>
+<body>
+
+<!-- HOME -->
+<div id="screen-home" class="screen active">
+  <header class="brand">
+    <div class="brand-logo">
+      <img src="favicon.png" alt="GifsLab Logo" onerror="this.style.display='none';this.parentNode.textContent='🎞️';">
+    </div>
+    <div class="brand-text">
+      <h1>GifsLab</h1>
+      <p>Smart Loop GIF Studio · Modern GIF89a Engine</p>
+    </div>
+  </header>
+
+  <div class="home-grid">
+    <button class="home-card" type="button" data-home-action="video-to-gif" data-nav="workspace">
+      <div class="hc-icon">🎬</div>
+      <div class="hc-title">Video → GIF</div>
+      <div class="hc-sub">Full video · Zoom trim · Frame accurate loop</div>
+    </button>
+
+    <button class="home-card" type="button" data-home-action="gif-editor" data-nav="workspace">
+      <div class="hc-icon">✂️</div>
+      <div class="hc-title">GIF Editor</div>
+      <div class="hc-sub">Cut, crop, zoom, color, speed, frames, text</div>
+    </button>
+
+    <button class="home-card" type="button" data-home-action="camera-to-gif" data-nav="camera">
+      <div class="hc-icon">🎥</div>
+      <div class="hc-title">Camera → GIF</div>
+      <div class="hc-sub">Record loop GIF with FPS control</div>
+    </button>
+
+    <button class="home-card" type="button" data-home-action="gif-to-video" data-nav="gif-to-video">
+      <div class="hc-icon">🔄</div>
+      <div class="hc-title">GIF → Video</div>
+      <div class="hc-sub">MP4 / WebM + optional audio track</div>
+    </button>
+  </div>
+
+  <div class="tools-row">
+    <button class="tool-circle" type="button" data-home-action="compress-gif" data-nav="compress">
+      <span class="tool-ico">🗜️</span>
+      <span class="tool-lbl">Compress GIF</span>
+    </button>
+    <button class="tool-circle" type="button" data-home-action="images-to-gif" data-nav="images-to-gif">
+      <span class="tool-ico">🖼️</span>
+      <span class="tool-lbl">Images → GIF</span>
+    </button>
+    <button class="tool-circle" type="button" data-home-action="gif-to-images" data-nav="images-to-gif">
+      <span class="tool-ico">🎞️</span>
+      <span class="tool-lbl">GIF → Images</span>
+    </button>
+  </div>
+
+  <button class="home-card library-card" type="button" data-home-action="library" data-nav="library">
+    <div class="hc-icon">📁</div>
+    <div class="hc-title">Library</div>
+    <div class="hc-sub">Custom folders · Saved loop GIFs · Backup & Share</div>
+    <div class="lib-stats" id="homeLibraryStats">Loading library...</div>
+  </button>
+
+  <div class="home-footer">
+    <span>Engine v2.0 · GIF89a Infinite Loop · OKLab Palette · 6-Worker Parallel</span>
+  </div>
+</div>
+
+<!-- DYNAMIC SCREENS (populated by ui modules) -->
+<div id="screen-workspace" class="screen"></div>
+<div id="screen-library" class="screen"></div>
+<div id="screen-camera" class="screen"></div>
+<div id="screen-gif-to-video" class="screen"></div>
+<div id="screen-compress" class="screen"></div>
+<div id="screen-images-to-gif" class="screen"></div>
+
+<!-- CUSTOM FOLDER MODAL -->
+<div id="folderModal" class="modal-overlay hidden">
+  <div class="modal-card">
+    <h3 id="folderModalTitle">Save to Library</h3>
+    <div id="folderModalList" class="folder-list"></div>
+    <div id="folderModalDivider" class="modal-divider">or create new custom folder</div>
+    <input type="text" id="newFolderInput" placeholder="Custom folder name (e.g. Memes, Loops, Stickers)" autocomplete="off">
+    <div class="modal-actions">
+      <button class="btn btn-secondary" id="folderModalCancel" type="button">Cancel</button>
+      <button class="btn btn-primary" id="folderModalCreate" type="button">Create & Save</button>
+    </div>
+  </div>
+</div>
+
+<!-- TOASTS -->
+<div id="toastContainer" class="toast-container"></div>
+
+<!-- ================= ENGINE: CONSTANTS + UTILS ================= -->
+<script src="engine/core/constants.js"></script>
+<script src="engine/utils/time.js"></script>
+<script src="engine/utils/color.js"></script>
+<script src="engine/utils/bitrate.js"></script>
+<script src="engine/utils/logger.js"></script>
+<script src="engine/utils/event-bus.js"></script>
+<script src="engine/utils/presets.js"></script>
+
+<!-- ================= ENGINE: CORE ================= -->
+<script src="engine/core/memory-guard.js"></script>
+<script src="engine/core/scheduler.js"></script>
+<script src="engine/core/codec.js"></script>
+<script src="engine/core/palette.js"></script>
+<script src="engine/core/dither.js"></script>
+<script src="engine/core/disposal.js"></script>
+
+<!-- ================= ENGINE: PIPELINE ================= -->
+<script src="engine/pipeline/timeline.js"></script>
+<script src="engine/pipeline/delta-analyzer.js"></script>
+<script src="engine/pipeline/lzw-continuous.js"></script>
+<script src="engine/pipeline/gif-writer.js"></script>
+<script src="engine/pipeline/gif-decoder.js"></script>
+<script src="engine/pipeline/video-muxer.js"></script>
+<script src="engine/pipeline/audio-encoder.js"></script>
+<script src="engine/pipeline/frame-store.js"></script>
+<script src="engine/pipeline/wasm-bridge.js"></script>
+
+<!-- ================= ENGINE: STORAGE ================= -->
+<script src="engine/storage/idb-engine.js"></script>
+<script src="engine/storage/opfs-engine.js"></script>
+<script src="engine/storage/php-bridge.js"></script>
+
+<!-- ================= ENGINE FACADE ================= -->
+<script src="engine/engine.js"></script>
+
+<!-- ================= ROOT BRIDGES & APP ================= -->
+<script src="db.js"></script>
+<script src="download.js"></script>
+<script src="app.js"></script>
+
+<!-- ================= UI MODULES ================= -->
+<script src="ui/home.js"></script>
+<script src="ui/trim-timeline.js"></script>
+<script src="ui/editor.js"></script>
+<script src="ui/editor-tools.js"></script>
+<script src="ui/workspace.js"></script>
+<script src="ui/library.js"></script>
+<script src="ui/camera.js"></script>
+<script src="ui/gif-to-video.js"></script>
+<script src="ui/compress.js"></script>
+<script src="ui/images-to-gif.js"></script>
+
+</body>
+</html>
