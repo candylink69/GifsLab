@@ -1,0 +1,31 @@
+{
+  "app": "GifsLab",
+  "version": "2.0.0",
+  "description": "GIF-first smart studio PHP gallery bridge (HopWeb compatible)",
+  "baseUrl": "http://127.0.0.1:57249",
+  "defaultGalleryFolder": "Movies/GifsLab",
+  "routes": {
+    "check": "/server/check.php",
+    "save": "/server/save.php"
+  },
+  "save": {
+    "method": "POST",
+    "contentType": "application/octet-stream",
+    "queryParams": ["folder", "name"],
+    "headers": ["X-Gifslab-Folder", "X-Gifslab-Name"],
+    "allowedExtensions": ["gif", "mp4", "webm", "png", "jpg", "jpeg"],
+    "defaultName": "gifslab_{timestamp}.gif",
+    "maxUploadBytes": 104857600,
+    "customFolders": true
+  },
+  "cors": {
+    "enabled": true,
+    "origins": ["*"],
+    "methods": ["GET", "POST", "OPTIONS"]
+  },
+  "capabilities": {
+    "gallerySave": true,
+    "customFolderName": true,
+    "audioVideoSupport": true
+  }
+}
