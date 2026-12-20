@@ -7,10 +7,9 @@
     new URL('../pipeline/gif-writer.js', base).href
   );
 
-  const Disposal = self.GifsLabDisposal;
   const GifWriter = self.GifsLabGifWriter;
 
-  self.onmessage = (e) => {
+  self.onmessage = async (e) => {
     const { type, jobId, action, payload } = e.data || {};
     if (type !== 'run') return;
     try {
