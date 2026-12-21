@@ -131,6 +131,8 @@
      * Render a frame/canvas/video frame onto target canvas with all active edits applied.
      */
     renderToCanvas(targetCanvas, source, srcW, srcH, options = {}) {
+      // renderToCanvas ke start me (let targetW = ... ke baad):
+if (!targetW || !targetH || !isFinite(targetW) || !isFinite(targetH)) return;
       if (!targetCanvas || !source) return;
       const st = this.state || this.defaultEditState();
       const crop = st.crop || { x: 0, y: 0, w: 1, h: 1 };
@@ -270,24 +272,38 @@
     },
 
     renderPreview() {
-      const ws = this.workspace;
-      if (!ws || !ws.canvas) return;
-      if (ws.mode === 'video' && ws.videoEl) {
-        this.renderToCanvas(ws.canvas, ws.videoEl, ws.media.width, ws.media.height);
-        return;
-      }
-      if (ws.mode === 'gif' && ws.decodedFrames && ws.decodedFrames.length) {
-        const idx = ws.currentFrameIndex || 0;
-        const f = ws.decodedFrames[idx];
-        if (!f) return;
-        const srcCanvas = ws._scratchSrc || document.createElement('canvas');
-        ws._scratchSrc = srcCanvas;
-        srcCanvas.width = f.width;
-        srcCanvas.height = f.height;
-        srcCanvas.getContext('2d').putImageData(new ImageData(new Uint8ClampedArray(f.rgba), f.width, f.height), 0, 0);
-        this.renderToCanvas(ws.canvas, srcCanvas, f.width, f.height);
-      }
-    },
+  const ws = this.workspace;
+  if (!ws || !ws.canvas) return;
+
+  if (ws.mode === 'video' && ws.videoEl) {
+    const w = ws.media?.width || ws.videoEl.videoWidth || 0;
+    const h = ws.media?.height || ws.videoEl.videoHeight || 0;
+    if (w && h) this.renderToCanvas(ws.canvas, ws.videoEl, w, h);
+    return;
+  }
+
+  if (ws.mode === 'gif' && ws.decodedFrames && ws.decodedFrames.length) {
+    const idx = ws.currentFrameIndex || 0;
+    const f = ws.decodedFrames[idx];
+    if (!f) return;
+
+    const fw = f.width || ws.media?.width || 0;
+    const fh = f.height || ws.media?.height || 0;
+    if (!fw || !fh) return;
+
+    const srcCanvas = ws._scratchSrc || document.createElement('canvas');
+    ws._scratchSrc = srcCanvas;
+    srcCanvas.width = fw;
+    srcCanvas.height = fh;
+    srcCanvas.getContext('2d').putImageData(
+      new ImageData(new Uint8ClampedArray(f.rgba), fw, fh),
+      0,
+      0
+    );
+
+    this.renderToCanvas(ws.canvas, srcCanvas, fw, fh);
+  }
+},
 
     startPlaybackLoop() {
       this.stopPlaybackLoop();
