@@ -4,12 +4,21 @@
 
   const HomeUI = {
     _inited: false,
+    _bound: false,
 
     init() {
       if (this._inited) return this;
       this._inited = true;
+
       this.ensureDOM();
       this.bind();
+      this.refresh();
+
+      // Library stats ko screen-home active hone par refresh karo
+      window.addEventListener('popstate', () => {
+        if ((window.App && window.App.currentScreen === 'home')) this.refresh();
+      });
+
       return this;
     },
 
@@ -25,6 +34,7 @@
         inp.style.display = 'none';
         screen.appendChild(inp);
       }
+
       if (!$('homeGifInput')) {
         const inp = document.createElement('input');
         inp.type = 'file';
@@ -35,81 +45,182 @@
       }
     },
 
-    bind() {
-      const nav = (target) => {
-        if (window.App?.navigateTo) App.navigateTo(target);
+    go(target) {
+      if (window.App && typeof window.App.navigateTo === 'function') {
+        window.App.navigateTo(target);
+      } else {
+        // Fallback agar App late load ho
+        qsa('.screen').forEach(s => s.classList.remove('active'));
+        const el = $('screen-' + target);
+        if (el) el.classList.add('active');
+      }
+    },
+
+    ensureModuleInit(name) {
+      const map = {
+        Workspace: window.GifsLabWorkspace,
+        Camera: window.GifsLabCameraUI,
+        GifToVideo: window.GifsLabGifToVideoUI,
+        Compress: window.GifsLabCompressUI,
+        ImagesToGif: window.GifsLabImagesToGifUI,
+        Library: window.GifsLabLibraryUI
       };
+      const mod = map[name];
+      if (mod && typeof mod.init === 'function') {
+        try { mod.init(); } catch (e) {}
+      }
+      return mod;
+    },
 
-      qsa('[data-home-action]').forEach(btn => {
-        if (btn._bound) return;
-        btn._bound = true;
+    async handleVideoFile(file) {
+      if (!file) return;
+      this.go('workspace');
+      await new Promise(r => setTimeout(r, 30));
+      const ws = this.ensureModuleInit('Workspace');
+      if (ws && typeof ws.openVideo === 'function') {
+        await ws.openVideo(file);
+      } else {
+        if (window.App?.toast) App.toast('Workspace module not loaded', 'error');
+      }
+    },
 
-        btn.addEventListener('click', () => {
+    async handleGifFile(file) {
+      if (!file) return;
+      this.go('workspace');
+      await new Promise(r => setTimeout(r, 30));
+      const ws = this.ensureModuleInit('Workspace');
+      if (ws && typeof ws.openGif === 'function') {
+        await ws.openGif(file, 'editor');
+      } else {
+        if (window.App?.toast) App.toast('Workspace module not loaded', 'error');
+      }
+    },
+
+    bind() {
+      if (this._bound) return;
+      this._bound = true;
+
+      // 1. Saare home buttons bind karo
+      qsa('#screen-home [data-home-action]').forEach(btn => {
+        if (btn._homeBound) return;
+        btn._homeBound = true;
+
+        btn.addEventListener('click', (e) => {
+          // data-nav wala duplicate handler block karo
+          e.stopPropagation();
+
           const act = btn.dataset.homeAction;
 
-          if (act === 'video-to-gif') {
-            $('homeVideoInput')?.click();
-          } else if (act === 'gif-editor') {
-            $('homeGifInput')?.click();
-          } else if (act === 'camera-to-gif') {
-            nav('camera');
-            if (window.GifsLabCameraUI) window.GifsLabCameraUI.open();
-          } else if (act === 'gif-to-video') {
-            nav('gif-to-video');
-            if (window.GifsLabGifToVideoUI) window.GifsLabGifToVideoUI.open();
-          } else if (act === 'compress-gif') {
-            nav('compress');
-            if (window.GifsLabCompressUI) window.GifsLabCompressUI.open();
-          } else if (act === 'images-to-gif') {
-            nav('images-to-gif');
-            if (window.GifsLabImagesToGifUI) window.GifsLabImagesToGifUI.open('images');
-          } else if (act === 'gif-to-images') {
-            nav('images-to-gif');
-            if (window.GifsLabImagesToGifUI) window.GifsLabImagesToGifUI.open('gif');
-          } else if (act === 'library') {
-            nav('library');
+          switch (act) {
+            case 'video-to-gif':
+              $('homeVideoInput')?.click();
+              break;
+
+            case 'gif-editor':
+              $('homeGifInput')?.click();
+              break;
+
+            case 'camera-to-gif': {
+              this.go('camera');
+              const cam = this.ensureModuleInit('Camera');
+              if (cam && typeof cam.open === 'function') cam.open();
+              break;
+            }
+
+            case 'gif-to-video': {
+              this.go('gif-to-video');
+              const gtv = this.ensureModuleInit('GifToVideo');
+              if (gtv && typeof gtv.open === 'function') gtv.open();
+              break;
+            }
+
+            case 'compress-gif': {
+              this.go('compress');
+              const cmp = this.ensureModuleInit('Compress');
+              if (cmp && typeof cmp.open === 'function') cmp.open();
+              break;
+            }
+
+            case 'images-to-gif': {
+              this.go('images-to-gif');
+              const itg = this.ensureModuleInit('ImagesToGif');
+              if (itg && typeof itg.open === 'function') itg.open('images');
+              break;
+            }
+
+            case 'gif-to-images': {
+              this.go('images-to-gif');
+              const itg2 = this.ensureModuleInit('ImagesToGif');
+              if (itg2 && typeof itg2.open === 'function') itg2.open('gif');
+              break;
+            }
+
+            case 'library':
+              this.go('library');
+              this.ensureModuleInit('Library');
+              if (window.GifsLabLibraryUI?.load) window.GifsLabLibraryUI.load();
+              break;
+
+            default:
+              break;
           }
-        });
+        }, true); // capture phase me pehle chale
       });
 
+      // 2. Video input change
       const vInp = $('homeVideoInput');
-      if (vInp && !vInp._bound) {
-        vInp._bound = true;
+      if (vInp && !vInp._homeInputBound) {
+        vInp._homeInputBound = true;
         vInp.addEventListener('change', async (e) => {
-          const f = e.target.files?.[0];
+          const f = e.target.files && e.target.files[0];
           e.target.value = '';
           if (!f) return;
-          nav('workspace');
-          if (window.GifsLabWorkspace) await window.GifsLabWorkspace.openVideo(f);
+          await this.handleVideoFile(f);
         });
       }
 
+      // 3. GIF input change
       const gInp = $('homeGifInput');
-      if (gInp && !gInp._bound) {
-        gInp._bound = true;
+      if (gInp && !gInp._homeInputBound) {
+        gInp._homeInputBound = true;
         gInp.addEventListener('change', async (e) => {
-          const f = e.target.files?.[0];
+          const f = e.target.files && e.target.files[0];
           e.target.value = '';
           if (!f) return;
-          nav('workspace');
-          if (window.GifsLabWorkspace) await window.GifsLabWorkspace.openGif(f, 'editor');
+          await this.handleGifFile(f);
         });
       }
     },
 
     refresh() {
-      if (window.GifsLabIDB && $('homeLibraryStats')) {
-        window.GifsLabIDB.getAllPreviews().then(all => {
-          $('homeLibraryStats').textContent = `${all.length} GIF${all.length === 1 ? '' : 's'} saved`;
-        }).catch(() => {});
+      const stats = $('homeLibraryStats');
+      if (!stats) return;
+      const db = window.GifsLabIDB || window.GifsLabDB || window.EngineDB;
+      if (!db || typeof db.getAllPreviews !== 'function') {
+        stats.textContent = 'Library ready';
+        return;
       }
+      db.getAllPreviews().then(all => {
+        const n = Array.isArray(all) ? all.length : 0;
+        stats.textContent = `${n} GIF${n === 1 ? '' : 's'} saved`;
+      }).catch(() => {
+        stats.textContent = 'Library ready';
+      });
     }
   };
 
   root.GifsLabHomeUI = HomeUI;
+
+  // Auto-init safely (App.init se pehle ya baad me, dono case me)
+  const boot = () => {
+    if (document.getElementById('screen-home')) {
+      HomeUI.init();
+    }
+  };
+
   if (document.readyState === 'loading') {
-    document.addEventListener('DOMContentLoaded', () => HomeUI.init());
+    document.addEventListener('DOMContentLoaded', boot);
   } else {
-    setTimeout(() => HomeUI.init(), 0);
+    setTimeout(boot, 0);
   }
 })(window);
