@@ -3,9 +3,11 @@
   const qsa = (sel, el = document) => Array.from(el.querySelectorAll(sel));
 
   const HomeUI = {
-    els: {},
+    _inited: false,
 
     init() {
+      if (this._inited) return this;
+      this._inited = true;
       this.ensureDOM();
       this.bind();
       return this;
@@ -14,6 +16,7 @@
     ensureDOM() {
       const screen = $('screen-home');
       if (!screen) return;
+
       if (!$('homeVideoInput')) {
         const inp = document.createElement('input');
         inp.type = 'file';
@@ -30,38 +33,25 @@
         inp.style.display = 'none';
         screen.appendChild(inp);
       }
-      if (!$('homeGifVideoInput')) {
-        const inp = document.createElement('input');
-        inp.type = 'file';
-        inp.id = 'homeGifVideoInput';
-        inp.accept = 'image/gif';
-        inp.style.display = 'none';
-        screen.appendChild(inp);
-      }
-      if (!$('homeCompressInput')) {
-        const inp = document.createElement('input');
-        inp.type = 'file';
-        inp.id = 'homeCompressInput';
-        inp.accept = 'image/gif';
-        inp.style.display = 'none';
-        screen.appendChild(inp);
-      }
     },
 
     bind() {
       const nav = (target) => {
-        if (window.App && App.navigateTo) App.navigateTo(target);
-        else if (window.GifsLabRouter) window.GifsLabRouter.go(target);
+        if (window.App?.navigateTo) App.navigateTo(target);
       };
 
       qsa('[data-home-action]').forEach(btn => {
         if (btn._bound) return;
         btn._bound = true;
+
         btn.addEventListener('click', () => {
           const act = btn.dataset.homeAction;
-          if (act === 'video-to-gif') $('homeVideoInput')?.click();
-          else if (act === 'gif-editor') $('homeGifInput')?.click();
-          else if (act === 'camera-to-gif') {
+
+          if (act === 'video-to-gif') {
+            $('homeVideoInput')?.click();
+          } else if (act === 'gif-editor') {
+            $('homeGifInput')?.click();
+          } else if (act === 'camera-to-gif') {
             nav('camera');
             if (window.GifsLabCameraUI) window.GifsLabCameraUI.open();
           } else if (act === 'gif-to-video') {
@@ -79,23 +69,6 @@
           } else if (act === 'library') {
             nav('library');
           }
-        });
-      });
-
-      // Direct card data-nav support (if index.html uses data-nav)
-      qsa('#screen-home [data-nav]').forEach(btn => {
-        if (btn._navBound) return;
-        btn._navBound = true;
-        btn.addEventListener('click', () => {
-          const target = btn.dataset.nav;
-          if (target === 'single' || target === 'video-to-gif' || target === 'workspace') $('homeVideoInput')?.click();
-          else if (target === 'multi') $('homeVideoInput')?.click();
-          else if (target === 'library') nav('library');
-          else if (target === 'camera') { nav('camera'); window.GifsLabCameraUI?.open?.(); }
-          else if (target === 'gif-to-video') { nav('gif-to-video'); window.GifsLabGifToVideoUI?.open?.(); }
-          else if (target === 'compress') { nav('compress'); window.GifsLabCompressUI?.open?.(); }
-          else if (target === 'images-to-gif') { nav('images-to-gif'); window.GifsLabImagesToGifUI?.open?.('images'); }
-          else nav(target);
         });
       });
 
@@ -120,30 +93,6 @@
           if (!f) return;
           nav('workspace');
           if (window.GifsLabWorkspace) await window.GifsLabWorkspace.openGif(f, 'editor');
-        });
-      }
-
-      const gvInp = $('homeGifVideoInput');
-      if (gvInp && !gvInp._bound) {
-        gvInp._bound = true;
-        gvInp.addEventListener('change', async (e) => {
-          const f = e.target.files?.[0];
-          e.target.value = '';
-          if (!f) return;
-          nav('gif-to-video');
-          if (window.GifsLabGifToVideoUI) await window.GifsLabGifToVideoUI.loadFile(f);
-        });
-      }
-
-      const cInp = $('homeCompressInput');
-      if (cInp && !cInp._bound) {
-        cInp._bound = true;
-        cInp.addEventListener('change', async (e) => {
-          const f = e.target.files?.[0];
-          e.target.value = '';
-          if (!f) return;
-          nav('compress');
-          if (window.GifsLabCompressUI) await window.GifsLabCompressUI.loadFile(f);
         });
       }
     },
