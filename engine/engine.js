@@ -56,7 +56,9 @@
 
       try { video.currentTime = 0; } catch (e) {}
       video.play().then(() => {
-        video.requestVideoFrameCallback(onFrame);
+        if (typeof video.requestVideoFrameCallback === 'function') {
+          video.requestVideoFrameCallback(onFrame);
+        } else finish(24);
       }).catch(() => finish(24));
 
       setTimeout(() => finish(24), 1200);
@@ -162,7 +164,6 @@
       }
 
       if (useRvfc) {
-        // First frame at exact startSec
         ctx.drawImage(video, 0, 0, width, height);
         let id = ctx.getImageData(0, 0, width, height);
         frames.push({
@@ -173,7 +174,7 @@
           height
         });
 
-        if (onProgress) onProgress({ percent: 1, message: 'Capturing frames in real-time...' });
+        if (onProgress) onProgress({ percent: 1, message: 'Capturing frames...' });
 
         await new Promise((resolve) => {
           let finished = false;
@@ -340,6 +341,11 @@
 
       const pools = this._ensurePools(cancelToken);
 
+      // IMPORTANT: declare outside try so finally can safely access it
+      let targetW = 0;
+      let targetH = 0;
+      let reservedPixels = 0;
+
       const report = (percent, message) => {
         if (onProgress) {
           try {
@@ -363,8 +369,8 @@
           ? Number(options.fps)
           : (meta.fps || C.DEFAULT_VIDEO_FPS);
 
-        let targetW = meta.width;
-        let targetH = meta.height;
+        targetW = meta.width;
+        targetH = meta.height;
 
         if (options.resolutionCap && options.resolutionCap > 0) {
           const maxSide = Math.max(meta.width, meta.height);
@@ -400,7 +406,8 @@
           }
         }
 
-        MemoryGuard.reservePixels(targetW * targetH * 10);
+        reservedPixels = targetW * targetH * 10;
+        MemoryGuard.reservePixels(reservedPixels);
 
         report(5, 'Decoding frames at original cadence...');
         const decoded = await decodeVideoRangeMain(file, {
@@ -561,7 +568,7 @@
         if (err.name !== 'AbortError') Logger.error('generateVideoToGif failed:', err);
         throw err;
       } finally {
-        MemoryGuard.releasePixels(targetW * targetH * 10);
+        if (reservedPixels > 0) MemoryGuard.releasePixels(reservedPixels);
       }
     },
 
