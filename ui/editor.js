@@ -1,34 +1,19 @@
 (function (root) {
-  const $ = id => document.getElementById(id);
   const Color = root.GifsLabColor;
 
-  /**
-   * GifsLab Editor Core:
-   * - Live preview canvas renderer (crop, zoom, pan, rotate, flip, color filters, overlays, redactions)
-   * - Undo/Redo stack with byte-budgeted snapshots
-   * - Frame-level RGBA transform for final GIF encode
-   * - Playback controller for video / GIF frame sequences
-   */
   const EditorUI = {
     state: null,
     undoStack: [],
     redoStack: [],
     maxHistory: 30,
     previewRaf: 0,
-    playback: {
-      active: false,
-      frames: [],
-      index: 0,
-      startTime: 0,
-      mode: 'normal',
-      reverse: false,
-      boomerang: false,
-      speed: 1
-    },
+    uiMode: 'crop', // 'crop' | 'panzoom'
+    selectedOverlayId: null,
+    selectedRedactId: null,
 
     defaultEditState() {
       return {
-        crop: { x: 0, y: 0, w: 1, h: 1 }, // normalized 0..1
+        crop: { x: 0, y: 0, w: 1, h: 1 },
         aspect: 'free',
         rotate: 0,
         flipH: false,
@@ -49,19 +34,28 @@
           sepia: 0,
           invert: 0
         },
-        overlays: [], // { id, type:'text'|'image', ... }
-        redactions: [], // { id, x,y,w,h (0..1), mode:'pixelate'|'blur'|'black' }
-        frameOrder: null, // array of indices or null
+        overlays: [],
+        redactions: [],
+        frameOrder: null,
         background: '#000000'
       };
     },
 
     init(workspace) {
       this.workspace = workspace;
-      this.state = this.defaultEditState();
-      this.undoStack = [];
+      if (!this.state) this.state = this.defaultEditState();
+      this.undoStack = [JSON.stringify(this.state)];
       this.redoStack = [];
       return this;
+    },
+
+    resetForNewMedia() {
+      this.state = this.defaultEditState();
+      this.undoStack = [JSON.stringify(this.state)];
+      this.redoStack = [];
+      this.uiMode = 'crop';
+      this.selectedOverlayId = null;
+      this.selectedRedactId = null;
     },
 
     pushHistory() {
@@ -81,6 +75,7 @@
       this.renderPreview();
       this.workspace?.updateUndoRedoButtons?.();
       this.workspace?.refreshToolPanel?.();
+      this.workspace?.refreshInteractiveLayer?.();
       this.workspace?.computeEstimate?.();
     },
 
@@ -92,14 +87,7 @@
       this.renderPreview();
       this.workspace?.updateUndoRedoButtons?.();
       this.workspace?.refreshToolPanel?.();
-      this.workspace?.computeEstimate?.();
-    },
-
-    reset() {
-      this.state = this.defaultEditState();
-      this.pushHistory();
-      this.renderPreview();
-      this.workspace?.refreshToolPanel?.();
+      this.workspace?.refreshInteractiveLayer?.();
       this.workspace?.computeEstimate?.();
     },
 
@@ -127,61 +115,90 @@
       return { width: cw, height: ch };
     },
 
-    /**
-     * Render a frame/canvas/video frame onto target canvas with all active edits applied.
-     */
-    renderToCanvas(targetCanvas, source, srcW, srcH, options = {}) {
-      // renderToCanvas ke start me (let targetW = ... ke baad):
-if (!targetW || !targetH || !isFinite(targetW) || !isFinite(targetH)) return;
-      if (!targetCanvas || !source) return;
-      const st = this.state || this.defaultEditState();
-      const crop = st.crop || { x: 0, y: 0, w: 1, h: 1 };
-
-      let cw = Math.max(2, Math.round(srcW * crop.w));
-      let ch = Math.max(2, Math.round(srcH * crop.h));
-      if (st.rotate === 90 || st.rotate === 270) {
+    _getFullDims(srcW, srcH) {
+      let cw = srcW, ch = srcH;
+      if (this.state.rotate === 90 || this.state.rotate === 270) {
         [cw, ch] = [ch, cw];
       }
+      return { width: cw, height: ch };
+    },
 
-      const targetW = options.width || cw;
-      const targetH = options.height || ch;
-      targetCanvas.width = targetW;
-      targetCanvas.height = targetH;
+    isCropEditing() {
+      return this.workspace &&
+        this.workspace.mode === 'video' || this.workspace?.mode === 'gif'
+        ? (this.workspace.activeTab === 'transform' && this.uiMode === 'crop' && !this.workspace.playing)
+        : false;
+    },
+
+    renderToCanvas(targetCanvas, source, srcW, srcH, options = {}) {
+      if (!targetCanvas || !source || !srcW || !srcH) return;
+      const st = this.state || this.defaultEditState();
+      const forceUncropped = !!options.forceUncropped;
+      const previewMaxSide = options.maxSide || 960;
+
+      let outW, outH;
+      if (forceUncropped) {
+        const full = this._getFullDims(srcW, srcH);
+        outW = full.width;
+        outH = full.height;
+      } else {
+        const out = this.getOutputDimensions(srcW, srcH);
+        outW = out.width;
+        outH = out.height;
+      }
+
+      // Scale down intrinsic canvas resolution for smooth live preview
+      const scale = Math.min(1, previewMaxSide / Math.max(outW, outH));
+      const cw = Math.max(2, Math.round(outW * scale));
+      const ch = Math.max(2, Math.round(outH * scale));
+
+      targetCanvas.width = cw;
+      targetCanvas.height = ch;
 
       const ctx = targetCanvas.getContext('2d');
       ctx.save();
-      ctx.clearRect(0, 0, targetW, targetH);
+      ctx.clearRect(0, 0, cw, ch);
+      ctx.fillStyle = st.background || '#000000';
+      ctx.fillRect(0, 0, cw, ch);
 
-      if (st.background && st.background !== 'transparent') {
-        ctx.fillStyle = st.background;
-        ctx.fillRect(0, 0, targetW, targetH);
-      }
-
-      ctx.translate(targetW / 2, targetH / 2);
+      ctx.translate(cw / 2, ch / 2);
       ctx.rotate((st.rotate || 0) * Math.PI / 180);
       if (st.flipH) ctx.scale(-1, 1);
       if (st.flipV) ctx.scale(1, -1);
 
-      const zoom = Math.max(0.2, Math.min(4, Number(st.zoom) || 1));
+      const zoom = Math.max(1, Math.min(4, Number(st.zoom) || 1));
       ctx.scale(zoom, zoom);
 
       ctx.filter = this._buildFilterString(st.filters);
 
-      // Draw cropped source
-      const sx = Math.round(srcW * crop.x);
-      const sy = Math.round(srcH * crop.y);
-      const sw = Math.max(2, Math.round(srcW * crop.w));
-      const sh = Math.max(2, Math.round(srcH * crop.h));
+      if (forceUncropped) {
+        const drawW = srcW * scale;
+        const drawH = srcH * scale;
+        const panX = (st.panX || 0) * drawW;
+        const panY = (st.panY || 0) * drawH;
+        ctx.drawImage(source, 0, 0, srcW, srcH, -drawW / 2 + panX, -drawH / 2 + panY, drawW, drawH);
+      } else {
+        const crop = st.crop || { x: 0, y: 0, w: 1, h: 1 };
+        const sx = Math.max(0, Math.round(srcW * crop.x));
+        const sy = Math.max(0, Math.round(srcH * crop.y));
+        const sw = Math.max(2, Math.round(srcW * crop.w));
+        const sh = Math.max(2, Math.round(srcH * crop.h));
 
-      const drawW = sw, drawH = sh;
-      ctx.drawImage(source, sx, sy, sw, sh, -drawW / 2 + (st.panX || 0), -drawH / 2 + (st.panY || 0), drawW, drawH);
+        const drawW = sw * scale;
+        const drawH = sh * scale;
+        const panX = (st.panX || 0) * drawW;
+        const panY = (st.panY || 0) * drawH;
+
+        ctx.drawImage(source, sx, sy, sw, sh, -drawW / 2 + panX, -drawH / 2 + panY, drawW, drawH);
+      }
+
       ctx.filter = 'none';
       ctx.restore();
 
-      // Overlays (drawn in output coordinates, unrotated)
-      this._drawOverlays(ctx, targetW, targetH, st.overlays);
-      // Redactions
-      this._drawRedactions(ctx, targetW, targetH, st.redactions);
+      if (!forceUncropped) {
+        this._drawOverlays(ctx, cw, ch, st.overlays);
+        this._drawRedactions(ctx, cw, ch, st.redactions);
+      }
     },
 
     _drawOverlays(ctx, W, H, overlays) {
@@ -228,12 +245,12 @@ if (!targetW || !targetH || !isFinite(targetW) || !isFinite(targetH)) return;
           ctx.drawImage(ctx.canvas, rx, ry, rw, rh, rx, ry, rw, rh);
           ctx.filter = 'none';
         } else {
-          // pixelate
           const block = Math.max(4, Math.round(Math.min(rw, rh) / 8));
           const tmp = document.createElement('canvas');
           const tw = Math.max(1, Math.floor(rw / block));
           const th = Math.max(1, Math.floor(rh / block));
-          tmp.width = tw; tmp.height = th;
+          tmp.width = tw;
+          tmp.height = th;
           tmp.getContext('2d').drawImage(ctx.canvas, rx, ry, rw, rh, 0, 0, tw, th);
           ctx.imageSmoothingEnabled = false;
           ctx.drawImage(tmp, 0, 0, tw, th, rx, ry, rw, rh);
@@ -243,119 +260,82 @@ if (!targetW || !targetH || !isFinite(targetW) || !isFinite(targetH)) return;
       }
     },
 
-    /**
-     * Apply edits to an RGBA frame buffer (for final encode).
-     */
-    transformRGBA(rgba, srcW, srcH, overrideState) {
-      const st = overrideState || this.state || this.defaultEditState();
-      const oldState = this.state;
-      if (overrideState) this.state = overrideState;
-      try {
-        const { width, height } = this.getOutputDimensions(srcW, srcH);
-        const srcCanvas = document.createElement('canvas');
-        srcCanvas.width = srcW;
-        srcCanvas.height = srcH;
-        srcCanvas.getContext('2d').putImageData(new ImageData(new Uint8ClampedArray(rgba), srcW, srcH), 0, 0);
-
-        const outCanvas = document.createElement('canvas');
-        this.renderToCanvas(outCanvas, srcCanvas, srcW, srcH, { width, height });
-        const outCtx = outCanvas.getContext('2d', { willReadFrequently: true });
-        const id = outCtx.getImageData(0, 0, width, height);
-        return {
-          rgba: new Uint8ClampedArray(id.data),
-          width,
-          height
-        };
-      } finally {
-        this.state = oldState;
-      }
-    },
-
-    renderPreview() {
-  const ws = this.workspace;
-  if (!ws || !ws.canvas) return;
-
-  if (ws.mode === 'video' && ws.videoEl) {
-    const w = ws.media?.width || ws.videoEl.videoWidth || 0;
-    const h = ws.media?.height || ws.videoEl.videoHeight || 0;
-    if (w && h) this.renderToCanvas(ws.canvas, ws.videoEl, w, h);
-    return;
-  }
-
-  if (ws.mode === 'gif' && ws.decodedFrames && ws.decodedFrames.length) {
-    const idx = ws.currentFrameIndex || 0;
-    const f = ws.decodedFrames[idx];
-    if (!f) return;
-
-    const fw = f.width || ws.media?.width || 0;
-    const fh = f.height || ws.media?.height || 0;
-    if (!fw || !fh) return;
-
-    const srcCanvas = ws._scratchSrc || document.createElement('canvas');
-    ws._scratchSrc = srcCanvas;
-    srcCanvas.width = fw;
-    srcCanvas.height = fh;
-    srcCanvas.getContext('2d').putImageData(
-      new ImageData(new Uint8ClampedArray(f.rgba), fw, fh),
-      0,
-      0
-    );
-
-    this.renderToCanvas(ws.canvas, srcCanvas, fw, fh);
-  }
-},
-
-    startPlaybackLoop() {
-      this.stopPlaybackLoop();
+    renderPreview(options = {}) {
       const ws = this.workspace;
-      if (!ws) return;
+      if (!ws || !ws.canvas) return;
+
+      const forceUncropped = !!options.forceUncropped ||
+        (ws.activeTab === 'transform' && this.uiMode === 'crop' && !ws.playing);
+
       if (ws.mode === 'video' && ws.videoEl) {
-        const tick = () => {
-          if (!ws.videoEl.paused) this.renderPreview();
-          this.previewRaf = requestAnimationFrame(tick);
-        };
-        this.previewRaf = requestAnimationFrame(tick);
-      } else if (ws.mode === 'gif' && ws.decodedFrames && ws.decodedFrames.length) {
-        let last = performance.now();
-        let frameIdx = ws.currentFrameIndex || 0;
-        const tick = (now) => {
-          if (!ws.isPlaying) { this.previewRaf = requestAnimationFrame(tick); return; }
-          const f = ws.decodedFrames[frameIdx];
-          const delayMs = Math.max(20, (f.delayCS || 4) * 10 / Math.max(0.25, this.state.speed || 1));
-          if (now - last >= delayMs) {
-            last = now;
-            if (this.state.reverse) frameIdx--;
-            else frameIdx++;
-            if (frameIdx >= ws.decodedFrames.length) frameIdx = 0;
-            if (frameIdx < 0) frameIdx = ws.decodedFrames.length - 1;
-            ws.currentFrameIndex = frameIdx;
-            ws.updateFrameBadge?.();
-            this.renderPreview();
-          }
-          this.previewRaf = requestAnimationFrame(tick);
-        };
-        this.previewRaf = requestAnimationFrame(tick);
+        const w = ws.media?.width || ws.videoEl.videoWidth || 0;
+        const h = ws.media?.height || ws.videoEl.videoHeight || 0;
+        if (w && h) {
+          this.renderToCanvas(ws.canvas, ws.videoEl, w, h, { forceUncropped });
+        }
+        return;
+      }
+
+      if (ws.mode === 'gif' && ws.decodedFrames && ws.decodedFrames.length) {
+        const idx = ws.currentFrameIndex || 0;
+        const f = ws.decodedFrames[idx];
+        if (!f) return;
+
+        const fw = f.width || ws.media?.width || 0;
+        const fh = f.height || ws.media?.height || 0;
+        if (!fw || !fh) return;
+
+        const srcCanvas = ws._scratchSrc || document.createElement('canvas');
+        ws._scratchSrc = srcCanvas;
+        srcCanvas.width = fw;
+        srcCanvas.height = fh;
+        srcCanvas.getContext('2d').putImageData(
+          new ImageData(new Uint8ClampedArray(f.rgba), fw, fh),
+          0,
+          0
+        );
+
+        this.renderToCanvas(ws.canvas, srcCanvas, fw, fh, { forceUncropped });
       }
     },
 
-    stopPlaybackLoop() {
-      if (this.previewRaf) cancelAnimationFrame(this.previewRaf);
-      this.previewRaf = 0;
+    transformRGBA(rgba, srcW, srcH) {
+      const st = this.state || this.defaultEditState();
+      const { width, height } = this.getOutputDimensions(srcW, srcH);
+
+      const srcCanvas = document.createElement('canvas');
+      srcCanvas.width = srcW;
+      srcCanvas.height = srcH;
+      srcCanvas.getContext('2d').putImageData(
+        new ImageData(new Uint8ClampedArray(rgba), srcW, srcH),
+        0,
+        0
+      );
+
+      const outCanvas = document.createElement('canvas');
+      this.renderToCanvas(outCanvas, srcCanvas, srcW, srcH, { forceUncropped: false, maxSide: 4096 });
+
+      // Ensure output canvas matches full output dims if preview scaling occurred
+      const finalW = outCanvas.width;
+      const finalH = outCanvas.height;
+      const outCtx = outCanvas.getContext('2d', { willReadFrequently: true });
+      const id = outCtx.getImageData(0, 0, finalW, finalH);
+
+      return {
+        rgba: new Uint8ClampedArray(id.data),
+        width: finalW,
+        height: finalH
+      };
     },
 
-    /**
-     * Build final ordered frame list with speed/reverse/boomerang/frameOrder + edits applied.
-     */
     async prepareFramesForExport(sourceFrames, srcW, srcH, fps, onProgress) {
       const st = this.state;
       let frames = sourceFrames.slice();
 
-      // Frame order
-      if (st.frameOrder && st.frameOrder.length === frames.length) {
-        frames = st.frameOrder.map(i => frames[i]).filter(Boolean);
+      if (st.frameOrder && st.frameOrder.length) {
+        frames = st.frameOrder.map(i => sourceFrames[i]).filter(Boolean);
       }
 
-      // Reverse / Boomerang
       if (st.reverse) {
         frames = frames.slice().reverse();
       } else if (st.boomerang) {
@@ -363,17 +343,13 @@ if (!targetW || !targetH || !isFinite(targetW) || !isFinite(targetH)) return;
         frames = frames.concat(rev);
       }
 
-      // Transform every frame
       const transformed = [];
       const total = frames.length;
+      const speedFactor = Math.max(0.25, Number(st.speed) || 1);
+
       for (let i = 0; i < total; i++) {
         const f = frames[i];
-        const srcCanvas = document.createElement('canvas');
-        srcCanvas.width = srcW;
-        srcCanvas.height = srcH;
-        srcCanvas.getContext('2d').putImageData(new ImageData(new Uint8ClampedArray(f.rgba), srcW, srcH), 0, 0);
         const out = this.transformRGBA(f.rgba, srcW, srcH);
-        const speedFactor = Math.max(0.25, Number(st.speed) || 1);
         const baseDelay = f.delayCS || Math.round(100 / Math.max(1, fps));
         const adjustedDelay = Math.max(2, Math.round(baseDelay / speedFactor));
 
@@ -385,8 +361,11 @@ if (!targetW || !targetH || !isFinite(targetW) || !isFinite(targetH)) return;
           delayCS: adjustedDelay
         });
 
-        if (onProgress && (i % 5 === 0 || i === total - 1)) {
-          onProgress({ percent: 15 + (i / total) * 35, message: `Applying edits ${i + 1}/${total}` });
+        if (onProgress && (i % 3 === 0 || i === total - 1)) {
+          onProgress({
+            percent: 15 + (i / total) * 35,
+            message: `Applying live edits ${i + 1}/${total}`
+          });
         }
         await new Promise(r => setTimeout(r, 0));
       }
@@ -396,6 +375,11 @@ if (!targetW || !targetH || !isFinite(targetW) || !isFinite(targetH)) return;
         width: transformed[0]?.width || srcW,
         height: transformed[0]?.height || srcH
       };
+    },
+
+    stopPlaybackLoop() {
+      if (this.previewRaf) cancelAnimationFrame(this.previewRaf);
+      this.previewRaf = 0;
     }
   };
 
