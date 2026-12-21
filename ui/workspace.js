@@ -8,10 +8,10 @@
   const TrimTL = root.GifsLabTrimTimeline;
 
   const Workspace = {
-    mode: 'video', // 'video' | 'gif'
+    _inited: false,
+    mode: 'video',
     media: null,
     videoEl: null,
-    hiddenVideo: null,
     decodedFrames: null,
     currentFrameIndex: 0,
     isPlaying: false,
@@ -37,6 +37,8 @@
     els: {},
 
     async init() {
+      if (this._inited) return this;
+      this._inited = true;
       this.ensureScreen();
       Editor.init(this);
       Tools.init(this);
@@ -44,17 +46,8 @@
       return this;
     },
 
-    ensureScreen() {
-      let screen = $('screen-workspace');
-      if (!screen) {
-        screen = document.createElement('div');
-        screen.id = 'screen-workspace';
-        screen.className = 'screen';
-        document.body.appendChild(screen);
-      }
-      if (screen.dataset.ready) return;
-
-      screen.innerHTML = `
+    _buildScreenHTML() {
+      return `
         <div class="topbar">
           <button class="back-btn" data-ws-back>← Back</button>
           <div class="topbar-brand">
@@ -134,7 +127,7 @@
             </div>
           </div>
           <div class="summary-box" data-ws-estimate style="margin-top:10px">Loading...</div>
-          <button class="btn btn-primary" data-ws-generate>⚡ Generate Loop GIF</button>
+          <button class="btn btn-primary" data-ws-generate disabled>⚡ Generate Loop GIF</button>
           <div class="progress-wrap" data-ws-progress style="display:none">
             <div class="progress-bar-bg"><div class="progress-fill" data-ws-progress-fill></div></div>
             <div class="status-text" data-ws-status>Ready</div>
@@ -165,7 +158,27 @@
           </div>
         </section>
       `;
+    },
 
+    ensureScreen() {
+      let screen = $('screen-workspace');
+      if (!screen) {
+        screen = document.createElement('div');
+        screen.id = 'screen-workspace';
+        screen.className = 'screen';
+        document.body.appendChild(screen);
+      }
+
+      if (!screen.dataset.ready) {
+        screen.innerHTML = this._buildScreenHTML();
+        screen.dataset.ready = '1';
+      }
+
+      this._cacheEls(screen);
+      return screen;
+    },
+
+    _cacheEls(screen) {
       this.els = {
         screen,
         video: screen.querySelector('[data-ws-video]'),
@@ -173,7 +186,7 @@
         badge: screen.querySelector('[data-ws-badge]'),
         playToggle: screen.querySelector('[data-ws-play-toggle]'),
         trimCard: screen.querySelector('[data-ws-trim-card]'),
-        trimHost: $('wsTrimTimeline'),
+        trimHost: screen.querySelector('#wsTrimTimeline'),
         tabs: screen.querySelector('[data-ws-tabs]'),
         toolPanel: screen.querySelector('[data-ws-tool-panel]'),
         resMode: screen.querySelector('[data-ws-res-mode]'),
@@ -204,8 +217,6 @@
       this.canvas = this.els.canvas;
       this.toolPanelEl = this.els.toolPanel;
       this.videoEl = this.els.video;
-
-      screen.dataset.ready = '1';
     },
 
     bindShell() {
@@ -258,6 +269,7 @@
     async openVideo(file) {
       const token = ++this.loadToken;
       this.cleanupMedia();
+
       this.mode = 'video';
       this.media = {
         file,
@@ -270,49 +282,82 @@
       };
       this.decodedFrames = null;
       this.result = null;
+
       this.els.outputCard.style.display = 'none';
       this.els.trimCard.style.display = 'block';
       this.els.video.style.display = 'block';
       this.els.canvas.style.display = 'none';
       this.els.badge.textContent = 'Loading video...';
+      this.els.generateBtn.disabled = true;
+
+      const url = URL.createObjectURL(file);
+      this._objectUrl = url;
+
+      const v = this.els.video;
+      v.src = url;
+      v.loop = false;
+      v.muted = true;
+      v.playsInline = true;
 
       try {
-        const meta = await Engine.loadMetadata(file);
-        if (token !== this.loadToken) return;
-        this.media.width = meta.width;
-        this.media.height = meta.height;
-        this.media.duration = meta.duration;
-        this.media.fps = meta.fps || 24;
+        await new Promise((resolve, reject) => {
+          if (v.readyState >= 1 && v.videoWidth) return resolve();
 
-        const url = URL.createObjectURL(file);
-        this._objectUrl = url;
-        this.els.video.src = url;
-        this.els.video.loop = false;
-        await new Promise((res) => {
-          const v = this.els.video;
-          v.onloadedmetadata = () => res();
-          v.onerror = () => res();
-          setTimeout(res, 1500);
+          const onMeta = () => { cleanup(); resolve(); };
+          const onErr = () => { cleanup(); reject(new Error('Video load failed')); };
+          const cleanup = () => {
+            v.removeEventListener('loadedmetadata', onMeta);
+            v.removeEventListener('error', onErr);
+          };
+
+          v.addEventListener('loadedmetadata', onMeta);
+          v.addEventListener('error', onErr);
+          setTimeout(() => { cleanup(); reject(new Error('Video metadata timeout')); }, 15000);
         });
 
-        this.hiddenVideo = this.els.video;
-        this.els.badge.textContent = `${meta.width}×${meta.height} · ${Time.fmtTime(meta.duration)} · ${Math.round(this.media.fps)} fps`;
+        if (token !== this.loadToken) return;
 
-        // Init timeline
-        if (this.trimTimeline) this.trimTimeline.destroy();
+        const width = v.videoWidth;
+        const height = v.videoHeight;
+        const duration = isFinite(v.duration) ? v.duration : 0;
+
+        if (!width || !height || !duration) throw new Error('Invalid video metadata');
+
+        let fps = 24;
+        try {
+          fps = await Engine.probeVideoFps(v);
+        } catch (e) {}
+
+        if (token !== this.loadToken) return;
+
+        this.media.width = width;
+        this.media.height = height;
+        this.media.duration = duration;
+        this.media.fps = fps;
+
+        try { v.currentTime = 0; } catch (e) {}
+
+        this.els.badge.textContent = `${width}×${height} · ${Time.fmtTimePrecise(duration)} · ${Math.round(fps)} fps`;
+
+        if (this.trimTimeline) {
+          this.trimTimeline.destroy();
+          this.trimTimeline = null;
+        }
+
         this.trimTimeline = new TrimTL(this.els.trimHost, {
-          videoEl: this.els.video,
-          fps: this.media.fps,
-          duration: this.media.duration,
+          videoEl: v,
+          fps,
+          duration,
           startSec: 0,
-          endSec: Math.min(2, this.media.duration),
+          endSec: Math.min(Math.max(0.5, 2), duration),
           onChange: (r) => {
             this.trimState = r;
             this.computeEstimate();
           }
         }).mount();
-        this.trimTimeline.setDuration(this.media.duration, this.media.fps);
-        const defEnd = Math.min(this.media.duration, 2);
+
+        this.trimTimeline.setDuration(duration, fps);
+        const defEnd = Math.min(duration, Math.max(0.5, Math.min(2, duration)));
         this.trimTimeline.setRange(0, defEnd);
         this.trimState = this.trimTimeline.getRange();
 
@@ -321,8 +366,10 @@
         this.highlightTab();
         Tools.render(this.activeTab);
         this.computeEstimate();
+        this.els.generateBtn.disabled = false;
       } catch (err) {
         console.error(err);
+        this.els.badge.textContent = '❌ ' + err.message;
         if (window.App?.toast) App.toast('Video load failed: ' + err.message, 'error');
       }
     },
@@ -330,6 +377,7 @@
     async openGif(file, intent = 'editor') {
       const token = ++this.loadToken;
       this.cleanupMedia();
+
       this.mode = 'gif';
       this.media = {
         file,
@@ -338,31 +386,48 @@
         width: 0,
         height: 0,
         duration: 0,
-        fps: 24
+        fps: 10
       };
       this.result = null;
+
       this.els.outputCard.style.display = 'none';
       this.els.video.style.display = 'none';
       this.els.canvas.style.display = 'block';
       this.els.badge.textContent = 'Decoding GIF frames...';
+      this.els.generateBtn.disabled = true;
 
       try {
         const decoded = await Engine.decodeGif(file);
         if (token !== this.loadToken) return;
+
+        if (!decoded || !decoded.frames || !decoded.frames.length || !decoded.width || !decoded.height) {
+          throw new Error('Invalid or empty GIF');
+        }
+
+        for (const f of decoded.frames) {
+          if (!f.width) f.width = decoded.width;
+          if (!f.height) f.height = decoded.height;
+          if (!f.delayCS) f.delayCS = 4;
+        }
+
         this.decodedFrames = decoded.frames;
         this.currentFrameIndex = 0;
+
         const totalCS = decoded.frames.reduce((a, f) => a + (f.delayCS || 4), 0);
-        const duration = totalCS / 100;
-        const fps = duration > 0 ? decoded.frames.length / duration : 10;
+        const duration = Math.max(0.01, totalCS / 100);
+        const fps = decoded.frames.length / duration;
 
         this.media.width = decoded.width;
         this.media.height = decoded.height;
         this.media.duration = duration;
         this.media.fps = Math.max(1, Math.round(fps));
 
-        this.els.badge.textContent = `${decoded.width}×${decoded.height} · ${decoded.frames.length} frames · ${Time.fmtTime(duration)}`;
+        this.els.badge.textContent = `${decoded.width}×${decoded.height} · ${decoded.frames.length} frames · ${Time.fmtTimePrecise(duration)}`;
 
-        if (this.trimTimeline) { this.trimTimeline.destroy(); this.trimTimeline = null; }
+        if (this.trimTimeline) {
+          this.trimTimeline.destroy();
+          this.trimTimeline = null;
+        }
         this.els.trimCard.style.display = 'none';
 
         Editor.init(this);
@@ -371,8 +436,10 @@
         this.highlightTab();
         Tools.render(this.activeTab);
         this.computeEstimate();
+        this.els.generateBtn.disabled = false;
       } catch (err) {
         console.error(err);
+        this.els.badge.textContent = '❌ ' + err.message;
         if (window.App?.toast) App.toast('GIF decode failed: ' + err.message, 'error');
       }
     },
@@ -380,14 +447,21 @@
     togglePlay() {
       if (this.mode === 'video') {
         const v = this.els.video;
-        if (v.paused) { v.play().catch(() => {}); this.els.playToggle.textContent = '⏸'; }
-        else { v.pause(); this.els.playToggle.textContent = '▶'; }
+        if (v.paused) {
+          v.play().catch(() => {});
+          this.els.playToggle.textContent = '⏸';
+        } else {
+          v.pause();
+          this.els.playToggle.textContent = '▶';
+        }
       } else {
         this.isPlaying = !this.isPlaying;
         this.els.playToggle.textContent = this.isPlaying ? '⏸' : '▶';
         if (this.isPlaying) {
           Editor.renderPreview();
           Editor.startPlaybackLoop();
+        } else {
+          Editor.stopPlaybackLoop();
         }
       }
     },
@@ -395,7 +469,6 @@
     updateFrameBadge() {
       if (!this.els.badge || this.mode !== 'gif') return;
       const f = this.decodedFrames?.[this.currentFrameIndex];
-      const fps = this.media?.fps || 10;
       this.els.badge.textContent = `${this.media.width}×${this.media.height} · Frame ${this.currentFrameIndex + 1}/${this.decodedFrames.length} · ${(f?.delayCS || 4) * 10}ms`;
     },
 
@@ -411,6 +484,7 @@
     syncOutputOptions() {
       const mode = this.els.resMode?.value || 'original';
       let cap = 0;
+
       if (mode === 'cap1080') cap = 1080;
       else if (mode === 'cap720') cap = 720;
       else if (mode === 'cap480') cap = 480;
@@ -431,7 +505,9 @@
       const crop = st.crop || { x: 0, y: 0, w: 1, h: 1 };
       w = Math.max(2, Math.round(w * crop.w));
       h = Math.max(2, Math.round(h * crop.h));
+
       if (st.rotate === 90 || st.rotate === 270) [w, h] = [h, w];
+
       if (this.output.resolutionCap > 0) {
         const maxSide = Math.max(w, h);
         if (maxSide > this.output.resolutionCap) {
@@ -450,12 +526,17 @@
       const st = Editor.state || Editor.defaultEditState();
       dur = Math.max(0.05, dur / Math.max(0.25, st.speed || 1));
       if (st.boomerang) dur *= 2;
+
       const fps = this.media.fps || 24;
       const est = Bitrate.estimateGifBytes({
-        width: dims.width, height: dims.height,
-        fps, durationSec: dur,
-        deltaFactor: 0.22, lossyFactor: this.output.lossy ? 0.78 : 1.0
+        width: dims.width,
+        height: dims.height,
+        fps,
+        durationSec: dur,
+        deltaFactor: 0.22,
+        lossyFactor: this.output.lossy ? 0.78 : 1.0
       });
+
       if (this.els.estimate) {
         this.els.estimate.innerHTML =
           `Original: <b>${this.media.width}×${this.media.height}</b> · Output: <b>${dims.width}×${dims.height}</b> · ` +
@@ -478,6 +559,7 @@
       this.els.status.className = 'status-text';
       this.els.status.textContent = 'Preparing GifsLab engine...';
       this.els.generateBtn.disabled = true;
+
       if (window.App?.requestWakeLock) await App.requestWakeLock();
 
       const onProgress = ({ percent, message }) => {
@@ -489,22 +571,31 @@
       try {
         const Ed = Editor;
         const st = Ed.state;
+
         const hasComplexEdits = st.rotate !== 0 || st.flipH || st.flipV || st.zoom !== 1 ||
           st.speed !== 1 || st.reverse || st.boomerang ||
           (st.filters && Object.values(st.filters).some(v => v !== 100 && v !== 0)) ||
-          (st.overlays && st.overlays.length) || (st.redactions && st.redactions.length) ||
+          (st.overlays && st.overlays.length) ||
+          (st.redactions && st.redactions.length) ||
           (st.crop && (st.crop.w < 0.999 || st.crop.h < 0.999 || st.crop.x > 0.001 || st.crop.y > 0.001)) ||
           (st.frameOrder && st.frameOrder.length);
 
-        const baseName = (this.output.outputName || (this.media.name || 'gifslab').replace(/\.[^.]+$/, '') + '_gifslab.gif');
+        const baseName = this.output.outputName || ((this.media.name || 'gifslab').replace(/\.[^.]+$/, '') + '_gifslab.gif');
         const filename = baseName.endsWith('.gif') ? baseName : baseName + '.gif';
 
         let res;
+
         if (this.mode === 'video' && !hasComplexEdits) {
           res = await Engine.generateVideoToGif(this.media.file, {
             startSec: this.trimState.startSec,
             endSec: this.trimState.endSec,
             fps: this.media.fps || 24,
+            videoMeta: {
+              duration: this.media.duration,
+              width: this.media.width,
+              height: this.media.height,
+              fps: this.media.fps || 24
+            },
             resolutionCap: this.output.resolutionCap,
             targetSizeMB: this.output.targetSizeMB,
             ditherMode: this.output.ditherMode,
@@ -514,34 +605,31 @@
             outputName: filename
           }, onProgress);
         } else {
-          // Decode source frames, apply edits, encode
           let srcFrames, srcW, srcH, fps, delaysCS;
+
           if (this.mode === 'gif') {
             srcFrames = this.decodedFrames;
-            srcW = this.media.width; srcH = this.media.height;
+            srcW = this.media.width;
+            srcH = this.media.height;
             fps = this.media.fps || 10;
             delaysCS = srcFrames.map(f => f.delayCS || 4);
           } else {
-            const pools = Engine._ensurePools ? Engine._ensurePools() : null;
-            if (!pools) throw new Error('Engine worker pool unavailable');
-            const decoded = await pools.decode.run({
-              action: 'decodeVideoRange',
-              payload: {
-                file: this.media.file,
-                startSec: this.trimState.startSec,
-                endSec: this.trimState.endSec,
-                fps: this.media.fps || 24,
-                maxFrames: 1800
-              },
-              onProgress: (p) => onProgress({ percent: 5 + (p.percent || 0) * 0.2, message: p.message })
-            });
+            const decoded = await Engine.decodeVideoRangeMain(this.media.file, {
+              startSec: this.trimState.startSec,
+              endSec: this.trimState.endSec,
+              fps: this.media.fps || 24,
+              maxFrames: 1800
+            }, (p) => onProgress({ percent: 5 + (p.percent || 0) * 0.2, message: p.message }));
+
             srcFrames = decoded.frames;
-            srcW = decoded.width; srcH = decoded.height;
+            srcW = decoded.width;
+            srcH = decoded.height;
             fps = decoded.fps || 24;
             delaysCS = decoded.delaysCS;
           }
 
           const prepared = await Ed.prepareFramesForExport(srcFrames, srcW, srcH, fps, onProgress);
+
           res = await Engine.encodeFramesToGif(prepared.frames, {
             width: prepared.width,
             height: prepared.height,
@@ -556,6 +644,7 @@
         }
 
         if (token !== this.loadToken) return;
+
         this.result = res;
         this._resultUrl = URL.createObjectURL(res.blob);
         this.els.resultImg.src = this._resultUrl;
@@ -568,6 +657,7 @@
         this.els.outputCard.style.display = 'block';
         this.els.progressFill.style.width = '100%';
         this.els.status.textContent = '✅ GIF generated (Loop ∞) · ' + Bitrate.formatBytes(res.size);
+
         if (window.App?.toast) App.toast('GIF ready: ' + Bitrate.formatBytes(res.size), 'success');
       } catch (err) {
         if (err.name === 'AbortError') {
@@ -617,8 +707,8 @@
       } else {
         const name = prompt('Custom folder name:', 'My GIFs') || 'My GIFs';
         const folders = await window.GifsLabIDB.getFolders();
-        let folder = folders.find(f => f.name === name);
-        let fid = folder ? folder.id : await window.GifsLabIDB.createFolder(name);
+        const folder = folders.find(f => f.name === name);
+        const fid = folder ? folder.id : await window.GifsLabIDB.createFolder(name);
         await doSave(fid);
       }
     },
@@ -671,12 +761,26 @@
     },
 
     cleanupMedia() {
-      if (this.trimTimeline) { this.trimTimeline.destroy(); this.trimTimeline = null; }
+      if (this.trimTimeline) {
+        this.trimTimeline.destroy();
+        this.trimTimeline = null;
+      }
       Editor.stopPlaybackLoop();
-      if (this._objectUrl) { try { URL.revokeObjectURL(this._objectUrl); } catch (e) {} this._objectUrl = null; }
-      if (this._resultUrl) { try { URL.revokeObjectURL(this._resultUrl); } catch (e) {} this._resultUrl = null; }
+
+      if (this._objectUrl) {
+        try { URL.revokeObjectURL(this._objectUrl); } catch (e) {}
+        this._objectUrl = null;
+      }
+      if (this._resultUrl) {
+        try { URL.revokeObjectURL(this._resultUrl); } catch (e) {}
+        this._resultUrl = null;
+      }
       if (this.els.video) {
-        try { this.els.video.pause(); this.els.video.removeAttribute('src'); this.els.video.load(); } catch (e) {}
+        try {
+          this.els.video.pause();
+          this.els.video.removeAttribute('src');
+          this.els.video.load();
+        } catch (e) {}
       }
       this.decodedFrames = null;
       this.isPlaying = false;
@@ -685,6 +789,9 @@
   };
 
   root.GifsLabWorkspace = Workspace;
-  if (document.readyState === 'loading') document.addEventListener('DOMContentLoaded', () => Workspace.init());
-  else setTimeout(() => Workspace.init(), 0);
+  if (document.readyState === 'loading') {
+    document.addEventListener('DOMContentLoaded', () => Workspace.init());
+  } else {
+    setTimeout(() => Workspace.init(), 0);
+  }
 })(window);
