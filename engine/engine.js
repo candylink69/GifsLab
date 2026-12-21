@@ -1,41 +1,275 @@
 (function (root) {
-  const isWorker = typeof importScripts === 'function';
-  const scope = isWorker ? self : window;
-  const C = scope.GifsLabEngineConstants;
-  const Codec = scope.GifsLabCodec;
-  const Palette = scope.GifsLabPalette;
-  const Dither = scope.GifsLabDither;
-  const Disposal = scope.GifsLabDisposal;
-  const Scheduler = scope.GifsLabScheduler;
-  const MemoryGuard = scope.GifsLabMemoryGuardInstance;
-  const Timeline = scope.GifsLabTimeline;
-  const DeltaAnalyzer = scope.GifsLabDeltaAnalyzer;
-  const GifWriter = scope.GifsLabGifWriter;
-  const GifDecoder = scope.GifsLabGifDecoder;
-  const VideoMuxer = scope.GifsLabVideoMuxer;
-  const AudioEncoderBridge = scope.GifsLabAudioEncoder;
-  const FrameStore = scope.GifsLabFrameStore;
-  const WasmBridge = scope.GifsLabWasmBridge;
-  const Time = scope.GifsLabTime;
-  const Bitrate = scope.GifsLabBitrate;
-  const Logger = scope.GifsLabLogger;
-  const Presets = scope.GifsLabPresets;
+  const C = root.GifsLabEngineConstants;
+  const Codec = root.GifsLabCodec;
+  const Disposal = root.GifsLabDisposal;
+  const Scheduler = root.GifsLabScheduler;
+  const MemoryGuard = root.GifsLabMemoryGuardInstance;
+  const Timeline = root.GifsLabTimeline;
+  const GifDecoder = root.GifsLabGifDecoder;
+  const VideoMuxer = root.GifsLabVideoMuxer;
+  const FrameStore = root.GifsLabFrameStore;
+  const Time = root.GifsLabTime;
+  const Bitrate = root.GifsLabBitrate;
+  const Logger = root.GifsLabLogger;
+  const CancellationToken = root.GifsLabCancellationToken;
 
   function resolveWorkerUrl(relPath) {
-    // Resolve relative to engine.js location
-    const scripts = document.scripts ? Array.from(document.scripts) : [];
-    const engineScript = scripts.find(s => s.src && s.src.includes('engine/engine.js'));
-    if (engineScript) {
-      const base = engineScript.src.slice(0, engineScript.src.lastIndexOf('/'));
-      return new URL(relPath, base + '/').href;
-    }
+    try {
+      const scripts = Array.from(document.scripts || []);
+      const engineScript = scripts.find(s => s.src && s.src.includes('engine/engine.js'));
+      if (engineScript) {
+        const base = engineScript.src.slice(0, engineScript.src.lastIndexOf('/'));
+        return new URL(relPath, base + '/').href;
+      }
+    } catch (e) {}
     return relPath;
+  }
+
+  function probeVideoFps(video) {
+    return new Promise((resolve) => {
+      if (!video || typeof video.requestVideoFrameCallback !== 'function') {
+        return resolve(24);
+      }
+
+      let resolved = false;
+      let frames = 0;
+      let first = 0;
+
+      const finish = (fps) => {
+        if (resolved) return;
+        resolved = true;
+        try { video.pause(); } catch (e) {}
+        try { video.currentTime = 0; } catch (e) {}
+        resolve(Math.max(1, Math.min(60, Math.round(fps || 24))));
+      };
+
+      const onFrame = (now) => {
+        if (!first) first = now;
+        frames++;
+        if (now - first < 350 && frames < 120) {
+          video.requestVideoFrameCallback(onFrame);
+        } else {
+          const elapsed = Math.max(1, now - first);
+          finish(frames / (elapsed / 1000));
+        }
+      };
+
+      try { video.currentTime = 0; } catch (e) {}
+      video.play().then(() => {
+        video.requestVideoFrameCallback(onFrame);
+      }).catch(() => finish(24));
+
+      setTimeout(() => finish(24), 1200);
+    });
+  }
+
+  async function decodeVideoRangeMain(file, options, onProgress) {
+    const startSec = Math.max(0, Number(options.startSec) || 0);
+    const requestedEnd = Number(options.endSec) || 0;
+    const targetFps = Math.max(1, Number(options.fps) || C.DEFAULT_VIDEO_FPS);
+    const maxFrames = Math.max(1, Math.min(1800, Number(options.maxFrames) || 1800));
+
+    const url = URL.createObjectURL(file);
+    const video = document.createElement('video');
+    video.preload = 'auto';
+    video.muted = true;
+    video.playsInline = true;
+    video.src = url;
+
+    const cleanup = () => {
+      try { video.pause(); } catch (e) {}
+      try { video.removeAttribute('src'); video.load(); } catch (e) {}
+      URL.revokeObjectURL(url);
+    };
+
+    try {
+      await new Promise((resolve, reject) => {
+        if (video.readyState >= 1) return resolve();
+        video.onloadedmetadata = () => resolve();
+        video.onerror = () => reject(new Error('Unable to load video'));
+        setTimeout(() => reject(new Error('Video metadata timeout')), 15000);
+      });
+
+      const width = video.videoWidth;
+      const height = video.videoHeight;
+      if (!width || !height) throw new Error('Video dimensions unavailable');
+
+      const duration = isFinite(video.duration) ? video.duration : requestedEnd;
+      const endSec = Math.min(duration, requestedEnd > 0 ? requestedEnd : duration);
+      const safeEnd = Math.max(startSec + 0.05, endSec);
+
+      const canvas = typeof OffscreenCanvas !== 'undefined'
+        ? new OffscreenCanvas(width, height)
+        : (() => {
+            const c = document.createElement('canvas');
+            c.width = width;
+            c.height = height;
+            return c;
+          })();
+      const ctx = canvas.getContext('2d', { willReadFrequently: true });
+
+      const seekTo = (sec) => new Promise((resolve) => {
+        let done = false;
+        const finish = () => {
+          if (done) return;
+          done = true;
+          video.removeEventListener('seeked', finish);
+          resolve();
+        };
+        video.addEventListener('seeked', finish);
+        try {
+          video.currentTime = Math.max(0, Math.min(Math.max(0, duration - 0.02), sec));
+        } catch (e) {
+          finish();
+        }
+        setTimeout(finish, 600);
+      });
+
+      await seekTo(startSec);
+
+      const frames = [];
+      const useRvfc = typeof video.requestVideoFrameCallback === 'function' && ((safeEnd - startSec) <= 8.0);
+
+      async function seekCaptureFallback() {
+        const schedule = Timeline.buildSchedule({
+          videoDurationSec: duration,
+          fps: targetFps,
+          startSec,
+          endSec: safeEnd,
+          maxFrames
+        });
+
+        for (let i = 0; i < schedule.frameCount; i++) {
+          const t = schedule.frames[i].timeSec;
+          await seekTo(t);
+          ctx.drawImage(video, 0, 0, width, height);
+          const id = ctx.getImageData(0, 0, width, height);
+          frames.push({
+            index: i,
+            mediaTime: t,
+            rgba: new Uint8ClampedArray(id.data),
+            width,
+            height
+          });
+
+          if (onProgress && (i % 3 === 0 || i === schedule.frameCount - 1)) {
+            onProgress({
+              percent: ((i + 1) / schedule.frameCount) * 100,
+              message: `Decoding frame ${i + 1}/${schedule.frameCount}`
+            });
+          }
+        }
+      }
+
+      if (useRvfc) {
+        // First frame at exact startSec
+        ctx.drawImage(video, 0, 0, width, height);
+        let id = ctx.getImageData(0, 0, width, height);
+        frames.push({
+          index: 0,
+          mediaTime: startSec,
+          rgba: new Uint8ClampedArray(id.data),
+          width,
+          height
+        });
+
+        if (onProgress) onProgress({ percent: 1, message: 'Capturing frames in real-time...' });
+
+        await new Promise((resolve) => {
+          let finished = false;
+          let lastMedia = startSec;
+
+          const finish = () => {
+            if (finished) return;
+            finished = true;
+            try { video.pause(); } catch (e) {}
+            resolve();
+          };
+
+          const onFrame = (now, metadata) => {
+            if (finished) return;
+            const mt = metadata && typeof metadata.mediaTime === 'number'
+              ? metadata.mediaTime
+              : video.currentTime;
+
+            if (mt >= safeEnd - 0.001 || frames.length >= maxFrames) {
+              finish();
+              return;
+            }
+
+            if (mt - lastMedia >= 0.004) {
+              lastMedia = mt;
+              ctx.drawImage(video, 0, 0, width, height);
+              const img = ctx.getImageData(0, 0, width, height);
+              frames.push({
+                index: frames.length,
+                mediaTime: mt,
+                rgba: new Uint8ClampedArray(img.data),
+                width,
+                height
+              });
+
+              if (onProgress) {
+                const p = Math.min(100, ((mt - startSec) / Math.max(0.05, safeEnd - startSec)) * 100);
+                onProgress({ percent: p, message: `Capturing frame ${frames.length}` });
+              }
+            }
+
+            video.requestVideoFrameCallback(onFrame);
+          };
+
+          video.play().then(() => {
+            video.requestVideoFrameCallback(onFrame);
+          }).catch(() => finish());
+
+          setTimeout(finish, Math.min(30000, Math.max(3000, (safeEnd - startSec) * 1000 + 2500)));
+        });
+
+        if (frames.length < 2) {
+          frames.length = 0;
+          await seekCaptureFallback();
+        }
+      } else {
+        await seekCaptureFallback();
+      }
+
+      const n = frames.length;
+      const delaysCS = new Array(n);
+      for (let i = 0; i < n; i++) {
+        const cur = frames[i].mediaTime;
+        const next = (i + 1 < n) ? frames[i + 1].mediaTime : safeEnd;
+        let deltaMs = (next - cur) * 1000;
+        if (!isFinite(deltaMs) || deltaMs < 10) deltaMs = 1000 / targetFps;
+        delaysCS[i] = Math.max(2, Math.round(deltaMs / 10));
+        frames[i].delayCS = delaysCS[i];
+      }
+
+      const firstT = frames[0] ? frames[0].mediaTime : startSec;
+      const lastT = frames[n - 1] ? frames[n - 1].mediaTime : safeEnd;
+      const actualDuration = Math.max(0.05, (lastT - firstT) + ((delaysCS[n - 1] || 4) * 10 / 1000));
+      const effectiveFps = n > 1
+        ? Math.max(1, Math.round(n / Math.max(0.05, lastT - firstT)))
+        : targetFps;
+
+      return {
+        width,
+        height,
+        durationSec: actualDuration,
+        fps: effectiveFps,
+        delaysCS,
+        frames
+      };
+    } finally {
+      cleanup();
+    }
   }
 
   const Engine = {
     version: C.ENGINE_VERSION,
     cancelToken: null,
     pools: null,
+    probeVideoFps,
+    decodeVideoRangeMain,
 
     async init() {
       const caps = await Codec.detectCapabilities();
@@ -44,6 +278,7 @@
 
     _ensurePools(cancelToken) {
       if (this.pools) return this.pools;
+
       const decodeUrl = resolveWorkerUrl('workers/decode-worker.js');
       const tileUrl = resolveWorkerUrl('workers/tile-diff-worker.js');
       const quantUrl = resolveWorkerUrl('workers/quant-dither-worker.js');
@@ -55,6 +290,7 @@
         quant: new Scheduler.WorkerPool([quantUrl, quantUrl], cancelToken),
         lzw: new Scheduler.WorkerPool([lzwUrl], cancelToken)
       };
+
       return this.pools;
     },
 
@@ -65,48 +301,71 @@
     },
 
     async loadMetadata(file) {
-      const pools = this._ensurePools();
-      return await pools.decode.run({ action: 'loadMetadata', payload: { file } });
+      const url = URL.createObjectURL(file);
+      const video = document.createElement('video');
+      video.preload = 'metadata';
+      video.muted = true;
+      video.playsInline = true;
+      video.src = url;
+
+      try {
+        await new Promise((resolve, reject) => {
+          if (video.readyState >= 1) return resolve();
+          video.onloadedmetadata = () => resolve();
+          video.onerror = () => reject(new Error('Unable to load video metadata'));
+          setTimeout(() => reject(new Error('Video metadata timeout')), 15000);
+        });
+
+        const fps = await probeVideoFps(video);
+
+        return {
+          duration: isFinite(video.duration) ? video.duration : 0,
+          width: video.videoWidth || 0,
+          height: video.videoHeight || 0,
+          name: file.name || 'video',
+          size: file.size || 0,
+          type: file.type || 'video/mp4',
+          fps
+        };
+      } finally {
+        try { video.removeAttribute('src'); video.load(); } catch (e) {}
+        URL.revokeObjectURL(url);
+      }
     },
 
-    /**
-     * Core Video -> GIF pipeline using 6 parallel workers:
-     * - Original resolution & original FPS by default (no forced downscale/choppy FPS)
-     * - Optional target size / resolution cap if user explicitly selects it
-     * - Tile delta + sub-rect + transparent skip + disposal state machine
-     * - Perceptual OKLab palette + anchored hybrid dithering
-     * - Continuous/Lossy deferred LZW + GIF89a muxer (loop=0 infinite)
-     */
     async generateVideoToGif(file, options = {}, onProgress = null, externalCancelToken = null) {
-      const cancelToken = externalCancelToken || new Scheduler.CancellationToken();
+      const cancelToken = externalCancelToken || new CancellationToken();
       this.cancelToken = cancelToken;
       MemoryGuard.reset();
+
       const pools = this._ensurePools(cancelToken);
 
       const report = (percent, message) => {
         if (onProgress) {
-          try { onProgress({ percent: Math.max(0, Math.min(100, percent)), message }); } catch (e) {}
+          try {
+            onProgress({ percent: Math.max(0, Math.min(100, percent)), message });
+          } catch (e) {}
         }
       };
 
       try {
         report(1, 'Reading video metadata...');
-        const meta = await pools.decode.run({ action: 'loadMetadata', payload: { file } });
+        const meta = options.videoMeta || await this.loadMetadata(file);
         cancelToken.throwIfCancelled();
 
-        // Trim range: full video supported; user can select arbitrary range
+        if (!meta.width || !meta.height || !meta.duration) {
+          throw new Error('Invalid video metadata');
+        }
+
         const startSec = options.startSec != null ? Number(options.startSec) : 0;
         const endSec = options.endSec != null ? Number(options.endSec) : meta.duration;
-        const fps = options.fps != null && Number(options.fps) > 0
+        const effectiveFps = options.fps && Number(options.fps) > 0
           ? Number(options.fps)
-          : (options.preserveOriginalFps !== false ? C.DEFAULT_VIDEO_FPS : Number(options.fps || C.DEFAULT_VIDEO_FPS));
-        // Note: browser HTMLVideoElement does not expose source FPS directly without demuxer;
-        // default preserves 24-30fps smooth cadence via centisecond error diffusion.
-        const effectiveFps = options.fps && Number(options.fps) > 0 ? Number(options.fps) : C.DEFAULT_VIDEO_FPS;
+          : (meta.fps || C.DEFAULT_VIDEO_FPS);
 
-        // Optional resolution cap only if user explicitly chose target size/cap
         let targetW = meta.width;
         let targetH = meta.height;
+
         if (options.resolutionCap && options.resolutionCap > 0) {
           const maxSide = Math.max(meta.width, meta.height);
           if (maxSide > options.resolutionCap) {
@@ -115,70 +374,77 @@
             targetH = Math.max(2, Math.round(meta.height * scale));
           }
         }
+
         if (options.targetSizeMB > 0 && !options.resolutionCap) {
           const est = Bitrate.estimateGifBytes({
-            width: targetW, height: targetH, fps: effectiveFps,
+            width: targetW,
+            height: targetH,
+            fps: effectiveFps,
             durationSec: Math.max(0.1, endSec - startSec)
           });
+
           const targetBytes = options.targetSizeMB * 1024 * 1024;
           if (est > targetBytes) {
             const rec = Bitrate.recommendScaleForTarget({
-              width: targetW, height: targetH, targetBytes,
-              durationSec: Math.max(0.1, endSec - startSec), fps: effectiveFps
+              width: targetW,
+              height: targetH,
+              targetBytes,
+              durationSec: Math.max(0.1, endSec - startSec),
+              fps: effectiveFps
             });
+
             if (rec.scale < 0.995) {
-              targetW = Math.max(2, Math.round(targetW * rec.scale / 2) * 2);
-              targetH = Math.max(2, Math.round(targetH * rec.scale / 2) * 2);
+              targetW = Math.max(2, Math.round((targetW * rec.scale) / 2) * 2);
+              targetH = Math.max(2, Math.round((targetH * rec.scale) / 2) * 2);
             }
           }
         }
 
-        MemoryGuard.reservePixels(targetW * targetH * 10); // reserve working slice
+        MemoryGuard.reservePixels(targetW * targetH * 10);
 
         report(5, 'Decoding frames at original cadence...');
-        const decoded = await pools.decode.run({
-          action: 'decodeVideoRange',
-          payload: {
-            file,
-            startSec,
-            endSec,
-            fps: effectiveFps,
-            maxFrames: 1800
-          },
-          onProgress: (p) => report(5 + (p.percent || 0) * 0.2, p.message)
-        });
+        const decoded = await decodeVideoRangeMain(file, {
+          startSec,
+          endSec,
+          fps: effectiveFps,
+          maxFrames: 1800
+        }, (p) => report(5 + (p.percent || 0) * 0.2, p.message));
+
         cancelToken.throwIfCancelled();
 
-        // If optional resolution cap requested, resize frames via scratch canvas
         let frames = decoded.frames;
         let width = decoded.width;
         let height = decoded.height;
+
         if (targetW !== width || targetH !== height) {
-          report(26, `Scaling to ${targetW}x${targetH} (user option)...`);
+          report(26, `Scaling to ${targetW}x${targetH}...`);
           const scratch = MemoryGuard.acquireScratchCanvas(targetW, targetH);
           const ctx = scratch.getContext('2d', { willReadFrequently: true });
+
           for (let i = 0; i < frames.length; i++) {
             const srcCanvas = MemoryGuard.acquireScratchCanvas(width, height);
             const sctx = srcCanvas.getContext('2d');
-            sctx.putImageData(new ImageData(frames[i].rgba, width, height), 0, 0);
+            sctx.putImageData(new ImageData(new Uint8ClampedArray(frames[i].rgba), width, height), 0, 0);
             ctx.drawImage(srcCanvas, 0, 0, targetW, targetH);
             const id = ctx.getImageData(0, 0, targetW, targetH);
             frames[i].rgba = new Uint8ClampedArray(id.data);
             frames[i].width = targetW;
             frames[i].height = targetH;
           }
+
           width = targetW;
           height = targetH;
         }
 
-        // 1. Build Global Perceptual Palette (sample up to 20 frames)
-        report(28, 'Building perceptual OKLab palette (K-Means++ + Zeng reorder)...');
+        report(28, 'Building perceptual OKLab palette...');
         const sampleCount = Math.min(frames.length, C.PALETTE_SAMPLE_FRAMES);
         const sampleFrames = [];
+
         for (let i = 0; i < sampleCount; i++) {
           const idx = Math.floor((i / Math.max(1, sampleCount - 1)) * (frames.length - 1));
           sampleFrames.push(frames[idx].rgba);
         }
+
         const palResult = await pools.quant.run({
           action: 'buildPalette',
           payload: {
@@ -188,12 +454,13 @@
             maxColors: options.maxColors || 255
           }
         });
+
         cancelToken.throwIfCancelled();
+
         const paletteObj = palResult.palette;
         const neighborTable = palResult.neighbors;
 
-        // 2. Quantize + Dither frames in parallel (2 workers)
-        report(38, `Quantizing & dithering ${frames.length} frames (parallel workers)...`);
+        report(38, `Quantizing & dithering ${frames.length} frames...`);
         const quantTasks = frames.map((f, i) => ({
           index: i,
           run: () => pools.quant.run({
@@ -208,16 +475,15 @@
             }
           })
         }));
+
         const indexedResults = await Scheduler.runOrdered(quantTasks, C.QUANT_DITHER_WORKERS, {
           cancelToken,
-          onProgress: (done, total) => {
-            report(38 + (done / total) * 32, `Quantizing frames ${done}/${total}`);
-          }
+          onProgress: (done, total) => report(38 + (done / total) * 32, `Quantizing frames ${done}/${total}`)
         });
+
         cancelToken.throwIfCancelled();
 
-        // 3. Disposal state machine + Sub-Rect optimizer + exact-duplicate -> 1x1
-        report(72, 'Computing spatiotemporal tile deltas & sub-rectangles...');
+        report(72, 'Computing tile deltas & sub-rectangles...');
         const framesIndexed = [];
         const rects = [];
         const disposals = [];
@@ -240,9 +506,7 @@
           }
         }
 
-        // 4. Assemble GIF89a via LZW worker (continuous/deferred + lossy neighbor)
-        report(80, 'Encoding continuous LZW & assembling GIF89a (loop=0 infinite)...');
-        const lossySetting = options.lossy != null ? !!options.lossy : true;
+        report(80, 'Encoding continuous LZW & assembling GIF89a...');
         const assembled = await pools.lzw.run({
           action: 'assembleGif',
           payload: {
@@ -250,7 +514,7 @@
             height,
             paletteRgb: paletteObj.rgb.buffer,
             loop: options.loop != null ? options.loop : C.GIF_LOOP_INFINITE,
-            lossy: lossySetting,
+            lossy: options.lossy != null ? !!options.lossy : true,
             neighborTable,
             framesIndexed,
             rects,
@@ -260,24 +524,26 @@
           transfer: [paletteObj.rgb.buffer],
           onProgress: (p) => report(80 + (p.percent || 0) * 0.19, p.message)
         });
+
         cancelToken.throwIfCancelled();
 
         const blob = new Blob([assembled.bytes], { type: 'image/gif' });
-
-        // Optional target-size enforcement pass if requested & actual > target
         const targetBytes = options.targetSizeMB > 0 ? options.targetSizeMB * 1024 * 1024 : 0;
+
         if (targetBytes > 0 && blob.size > targetBytes * 1.05 && !options._retry) {
-          report(94, `Target size check: ${Bitrate.formatBytes(blob.size)} > ${options.targetSizeMB} MB. Auto-tuning lossy/target...`);
+          report(94, `Target size check: ${Bitrate.formatBytes(blob.size)} > ${options.targetSizeMB} MB. Auto-tuning...`);
           const ratio = Math.sqrt(targetBytes / blob.size);
           const retryOpts = Object.assign({}, options, {
             _retry: true,
+            videoMeta: meta,
             resolutionCap: options.resolutionCap || Math.round(Math.max(width, height) * ratio),
             lossy: true
           });
           return await this.generateVideoToGif(file, retryOpts, onProgress, cancelToken);
         }
 
-        report(100, `Done: ${Bitrate.formatBytes(blob.size)} · ${width}×${height} · ${effectiveFps} fps · ${frames.length} frames`);
+        report(100, `Done: ${Bitrate.formatBytes(blob.size)} · ${width}×${height} · ${effectiveFps} fps`);
+
         return {
           blob,
           filename: options.outputName || (String(file.name || 'video').replace(/\.[^.]+$/, '') + '_gifslab.gif'),
@@ -299,17 +565,20 @@
       }
     },
 
-    /**
-     * Encode pre-quantized or RGBA frames (Editor / Images / Camera) to GIF89a.
-     */
     async encodeFramesToGif(frames, options = {}, onProgress = null) {
-      const cancelToken = new Scheduler.CancellationToken();
+      const cancelToken = new CancellationToken();
       this.cancelToken = cancelToken;
       const pools = this._ensurePools(cancelToken);
+
+      if (!frames || !frames.length) throw new Error('No frames to encode');
       const width = options.width || frames[0].width;
       const height = options.height || frames[0].height;
+      if (!width || !height) throw new Error('Invalid frame dimensions');
+
       const report = (percent, message) => {
-        if (onProgress) try { onProgress({ percent, message }); } catch (e) {}
+        if (onProgress) {
+          try { onProgress({ percent, message }); } catch (e) {}
+        }
       };
 
       try {
@@ -319,6 +588,7 @@
           action: 'buildPalette',
           payload: { frames: sampleFrames, width, height, maxColors: options.maxColors || 255 }
         });
+
         const paletteObj = palResult.palette;
         const neighborTable = palResult.neighbors;
 
@@ -337,7 +607,11 @@
             }
           })
         }));
-        const quantized = await Scheduler.runOrdered(quantTasks, C.QUANT_DITHER_WORKERS, { cancelToken });
+
+        const quantized = await Scheduler.runOrdered(quantTasks, C.QUANT_DITHER_WORKERS, {
+          cancelToken,
+          onProgress: (done, total) => report(25 + (done / total) * 40, `Quantizing frames ${done}/${total}`)
+        });
 
         const framesIndexed = [];
         const rects = [];
@@ -348,6 +622,7 @@
           const curIdx = quantized[i].indexed;
           const prevIdx = i > 0 ? quantized[i - 1].indexed : null;
           const delta = Disposal.analyzeFrameDelta(prevIdx, curIdx, width, height);
+
           if (delta.exactSame) {
             framesIndexed.push(new Uint8Array([curIdx[0]]));
             rects.push({ x: 0, y: 0, w: 1, h: 1 });
@@ -364,23 +639,30 @@
         const assembled = await pools.lzw.run({
           action: 'assembleGif',
           payload: {
-            width, height,
+            width,
+            height,
             paletteRgb: paletteObj.rgb.buffer,
             loop: options.loop != null ? options.loop : 0,
             lossy: options.lossy != null ? !!options.lossy : true,
             neighborTable,
-            framesIndexed, rects, delaysCS, disposals
+            framesIndexed,
+            rects,
+            delaysCS,
+            disposals
           },
           transfer: [paletteObj.rgb.buffer]
         });
 
         const blob = new Blob([assembled.bytes], { type: 'image/gif' });
+
         report(100, `GIF ready: ${Bitrate.formatBytes(blob.size)}`);
+
         return {
           blob,
           filename: options.filename || 'gifslab.gif',
           size: blob.size,
-          width, height,
+          width,
+          height,
           fps: options.fps || 24,
           duration: delaysCS.reduce((a, b) => a + b, 0) / 100,
           frameCount: frames.length,
@@ -396,7 +678,12 @@
     },
 
     async compressGif(blob, options = {}, onProgress = null) {
-      const report = (p, m) => { if (onProgress) try { onProgress({ percent: p, message: m }); } catch (e) {} };
+      const report = (p, m) => {
+        if (onProgress) {
+          try { onProgress({ percent: p, message: m }); } catch (e) {}
+        }
+      };
+
       report(10, 'Decoding GIF frames...');
       const decoded = await this.decodeGif(blob);
 
@@ -410,19 +697,29 @@
         const newH = Math.max(2, Math.round(height * scale));
         const scratch = MemoryGuard.acquireScratchCanvas(newW, newH);
         const ctx = scratch.getContext('2d', { willReadFrequently: true });
+
         for (const f of decoded.frames) {
           const sCanvas = MemoryGuard.acquireScratchCanvas(width, height);
-          sCanvas.getContext('2d').putImageData(new ImageData(f.rgba, width, height), 0, 0);
+          sCanvas.getContext('2d').putImageData(
+            new ImageData(new Uint8ClampedArray(f.rgba), width, height),
+            0,
+            0
+          );
           ctx.drawImage(sCanvas, 0, 0, newW, newH);
           f.rgba = new Uint8ClampedArray(ctx.getImageData(0, 0, newW, newH).data);
+          f.width = newW;
+          f.height = newH;
         }
+
         width = newW;
         height = newH;
       }
 
-      const delaysCS = decoded.frames.map(f => f.delayCS);
-      let result = await this.encodeFramesToGif(decoded.frames, {
-        width, height,
+      const delaysCS = decoded.frames.map(f => f.delayCS || 4);
+
+      const result = await this.encodeFramesToGif(decoded.frames, {
+        width,
+        height,
         delaysCS,
         loop: options.loop != null ? options.loop : 0,
         ditherMode: options.ditherMode || 'anchored_hybrid',
@@ -439,17 +736,21 @@
           ditherStrength: 0.5
         }), onProgress);
       }
+
       report(100, `Compressed GIF: ${Bitrate.formatBytes(result.size)}`);
       return result;
     },
 
-    /**
-     * GIF -> Video (MP4/WebM) with optional audio track.
-     */
     async gifToVideo(gifBlob, options = {}, onProgress = null) {
-      const report = (p, m) => { if (onProgress) try { onProgress({ percent: p, message: m }); } catch (e) {} };
+      const report = (p, m) => {
+        if (onProgress) {
+          try { onProgress({ percent: p, message: m }); } catch (e) {}
+        }
+      };
+
       report(10, 'Decoding GIF frames...');
       const decoded = await this.decodeGif(gifBlob);
+
       const width = options.width || decoded.width;
       const height = options.height || decoded.height;
       const fps = options.fps || 24;
@@ -460,6 +761,7 @@
 
       const chunks = [];
       let avcC = null;
+
       const encoder = new VideoEncoder({
         output: (chunk, meta) => {
           const data = new Uint8Array(chunk.byteLength);
@@ -472,27 +774,33 @@
           });
           if (meta && meta.decoderConfig && meta.decoderConfig.description) {
             avcC = meta.decoderConfig.description;
-   }
+          }
         },
         error: (e) => Logger.error('VideoEncoder error', e)
       });
+
       encoder.configure(picked.config);
 
-      // Build frames timeline with total duration
       const delaysCS = decoded.frames.map(f => f.delayCS || 4);
       let accMs = 0;
+
       for (let i = 0; i < decoded.frames.length; i++) {
         const f = decoded.frames[i];
         const scratch = MemoryGuard.acquireScratchCanvas(width, height);
         const ctx = scratch.getContext('2d');
         const sCanvas = MemoryGuard.acquireScratchCanvas(decoded.width, decoded.height);
-        sCanvas.getContext('2d').putImageData(new ImageData(f.rgba, decoded.width, decoded.height), 0, 0);
+        sCanvas.getContext('2d').putImageData(
+          new ImageData(new Uint8ClampedArray(f.rgba), decoded.width, decoded.height),
+          0,
+          0
+        );
         ctx.drawImage(sCanvas, 0, 0, width, height);
 
         const frame = new VideoFrame(scratch, {
           timestamp: Math.round(accMs * 1000),
           duration: Math.round((delaysCS[i] * 10) * 1000)
         });
+
         encoder.encode(frame, { keyFrame: i === 0 || i % Math.max(1, Math.round(fps)) === 0 });
         frame.close();
         accMs += delaysCS[i] * 10;
@@ -501,60 +809,77 @@
           report(20 + (i / decoded.frames.length) * 60, `Encoding video frame ${i + 1}/${decoded.frames.length}`);
         }
       }
+
       await encoder.flush();
       encoder.close();
 
       const muxer = new VideoMuxer({
         container: picked.container,
-        width, height, fps,
+        width,
+        height,
+        fps,
         avcC
       });
+
       for (const c of chunks) muxer.addVideoChunk(c.data, c);
 
       const outBlob = muxer.finalize(accMs);
+
       report(100, `Video ready: ${Bitrate.formatBytes(outBlob.size)}`);
+
       return {
         blob: outBlob,
         filename: options.filename || `gifslab_${Date.now()}.${picked.container}`,
         size: outBlob.size,
-        width, height, fps,
+        width,
+        height,
+        fps,
         duration: accMs / 1000,
         format: picked.container
       };
     },
 
     async imagesToGif(files, options = {}, onProgress = null) {
-      const cancelToken = new Scheduler.CancellationToken();
+      const cancelToken = new CancellationToken();
       const pools = this._ensurePools(cancelToken);
       const decoded = await pools.decode.run({ action: 'decodeImages', payload: { files } });
+
       const delaysCS = files.map(() => options.delayCS || 10);
+
       return await this.encodeFramesToGif(decoded.frames, {
         width: decoded.width,
         height: decoded.height,
         delaysCS,
         filename: options.filename || 'images_gifslab.gif',
-        loop: options.loop != null ? options.loop : 0
+        loop: options.loop != null ? options.loop : 0,
+        ditherMode: options.ditherMode || 'anchored_hybrid',
+        ditherStrength: options.ditherStrength != null ? options.ditherStrength : 0.85
       }, onProgress);
     },
 
     async gifToImages(gifBlob, options = {}) {
       const decoded = await this.decodeGif(gifBlob);
       const images = [];
+
       for (let i = 0; i < decoded.frames.length; i++) {
         const f = decoded.frames[i];
         const canvas = MemoryGuard.acquireScratchCanvas(decoded.width, decoded.height);
         const ctx = canvas.getContext('2d');
-        ctx.putImageData(new ImageData(f.rgba, decoded.width, decoded.height), 0, 0);
+        ctx.putImageData(new ImageData(new Uint8ClampedArray(f.rgba), decoded.width, decoded.height), 0, 0);
+
         const blob = await new Promise((res) => {
-          if (canvas.convertToBlob) canvas.convertToBlob({ type: options.mime || 'image/png' }).then(res);
-          else canvas.toBlob(res, options.mime || 'image/png');
+          const mime = options.mime || 'image/png';
+          if (canvas.convertToBlob) canvas.convertToBlob({ type: mime }).then(res);
+          else canvas.toBlob(res, mime);
         });
+
         images.push({ blob, index: i, delayCS: f.delayCS });
       }
+
       return { images, width: decoded.width, height: decoded.height, frameCount: images.length };
     }
   };
 
-  scope.GifsLabEngine = Engine;
-  if (!scope.PreviewerEngine) scope.PreviewerEngine = Engine; // compatibility bridge if needed
-})(this);
+  root.GifsLabEngine = Engine;
+  if (!root.PreviewerEngine) root.PreviewerEngine = Engine;
+})(window);
