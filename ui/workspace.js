@@ -14,8 +14,10 @@
     videoEl: null,
     decodedFrames: null,
     currentFrameIndex: 0,
-    isPlaying: false,
+    playing: false,
     canvas: null,
+    canvasWrap: null,
+    interactiveLayer: null,
     toolPanelEl: null,
     trimTimeline: null,
     trimState: { startSec: 0, endSec: 1, durationSec: 1, frameCount: 24, fps: 24 },
@@ -33,8 +35,11 @@
     result: null,
     processing: false,
     loadToken: 0,
-    activeTab: 'trim',
+    activeTab: 'transform',
     els: {},
+    _raf: 0,
+    _reversePreviewCache: null,
+    _scratchSrc: null,
 
     async init() {
       if (this._inited) return this;
@@ -63,23 +68,25 @@
         <h2 class="screen-title" data-ws-title>GifsLab Workspace</h2>
 
         <section class="card">
-          <div style="position:relative;background:#0a0f18;border:1px solid #26344e;border-radius:11px;overflow:hidden;display:flex;align-items:center;justify-content:center;min-height:170px">
-            <video data-ws-video playsinline muted style="width:100%;max-height:300px;display:block;object-fit:contain"></video>
-            <canvas data-ws-canvas style="width:100%;max-height:300px;display:none;object-fit:contain"></canvas>
-            <div style="position:absolute;left:8px;top:8px;background:rgba(7,10,16,.72);padding:4px 8px;border-radius:6px;font-size:11px;color:#7dd3fc" data-ws-badge>—</div>
-            <div style="position:absolute;right:8px;bottom:8px;display:flex;gap:6px">
-              <button class="mini-btn" data-ws-play-toggle style="background:rgba(7,10,16,.78)">▶</button>
+          <div class="ws-stage" style="position:relative;background:#0a0f18;border:1px solid #26344e;border-radius:11px;overflow:hidden;display:flex;align-items:center;justify-content:center;min-height:180px">
+            <video data-ws-video playsinline muted preload="auto" style="position:absolute;inset:0;width:100%;height:100%;object-fit:contain;opacity:0;pointer-events:none"></video>
+            <div data-ws-canvas-wrap style="position:relative;display:inline-block;line-height:0;max-width:100%;z-index:2">
+              <canvas data-ws-canvas style="display:block;max-width:100%;max-height:340px;width:auto;height:auto;background:#0a0f18"></canvas>
+              <div data-ws-interactive-layer style="position:absolute;inset:0;touch-action:none;overflow:hidden"></div>
             </div>
+            <div style="position:absolute;left:8px;top:8px;background:rgba(7,10,16,.72);padding:4px 8px;border-radius:6px;font-size:11px;color:#7dd3fc;z-index:5" data-ws-badge>—</div>
+            <button class="mini-btn" data-ws-play-toggle style="position:absolute;right:8px;bottom:8px;background:rgba(7,10,16,.82);z-index:5;width:38px;height:38px;border-radius:10px;font-size:15px">▶</button>
           </div>
+          <div style="font-size:11px;color:#8b9bb4;margin-top:6px;text-align:center" data-ws-play-hint>▶ dabane par sirf selected range loop me chalega (live edits ke saath)</div>
         </section>
 
         <section class="card" data-ws-trim-card>
-          <div class="card-title"><span class="step-badge">1</span> Timeline & Trim (Full Video · Zoomable · Frame Accurate)</div>
+          <div class="card-title"><span class="step-badge">1</span> Timeline & Trim (Full Video · Swipe to Scroll · Frame Accurate)</div>
           <div id="wsTrimTimeline"></div>
         </section>
 
         <section class="card">
-          <div class="card-title"><span class="step-badge">2</span> Editing Tools</div>
+          <div class="card-title"><span class="step-badge">2</span> Live Editing Tools</div>
           <div style="display:flex;gap:6px;flex-wrap:wrap;margin-bottom:10px" data-ws-tabs>
             ${[
               ['transform', 'Crop/Zoom'],
@@ -168,12 +175,10 @@
         screen.className = 'screen';
         document.body.appendChild(screen);
       }
-
       if (!screen.dataset.ready) {
         screen.innerHTML = this._buildScreenHTML();
         screen.dataset.ready = '1';
       }
-
       this._cacheEls(screen);
       return screen;
     },
@@ -183,6 +188,8 @@
         screen,
         video: screen.querySelector('[data-ws-video]'),
         canvas: screen.querySelector('[data-ws-canvas]'),
+        canvasWrap: screen.querySelector('[data-ws-canvas-wrap]'),
+        interactiveLayer: screen.querySelector('[data-ws-interactive-layer]'),
         badge: screen.querySelector('[data-ws-badge]'),
         playToggle: screen.querySelector('[data-ws-play-toggle]'),
         trimCard: screen.querySelector('[data-ws-trim-card]'),
@@ -215,6 +222,8 @@
         redoBtn: screen.querySelector('[data-ws-redo]')
       };
       this.canvas = this.els.canvas;
+      this.canvasWrap = this.els.canvasWrap;
+      this.interactiveLayer = this.els.interactiveLayer;
       this.toolPanelEl = this.els.toolPanel;
       this.videoEl = this.els.video;
     },
@@ -225,6 +234,7 @@
       s._wsBound = true;
 
       s.querySelector('[data-ws-back]')?.addEventListener('click', () => {
+        this.stopPlayback();
         this.cancelProcessing();
         this.cleanupMedia();
         if (window.App?.internalBack) window.App.internalBack();
@@ -237,8 +247,11 @@
       this.els.tabs?.querySelectorAll('[data-ws-tab]').forEach(btn => {
         btn.addEventListener('click', () => {
           this.activeTab = btn.dataset.wsTab;
+          if (this.activeTab === 'transform') Editor.uiMode = 'crop';
           this.highlightTab();
           Tools.render(this.activeTab);
+          Editor.renderPreview();
+          this.refreshInteractiveLayer();
         });
       });
 
@@ -255,6 +268,16 @@
       this.els.saveGalleryBtn?.addEventListener('click', () => this.saveToGallery());
       this.els.downloadBtn?.addEventListener('click', () => this.downloadResult());
       this.els.shareBtn?.addEventListener('click', () => this.shareResult());
+
+      // Canvas / video seeked live render
+      this.els.video?.addEventListener('seeked', () => {
+        if (!this.playing) {
+          Editor.renderPreview();
+        }
+      });
+      this.els.video?.addEventListener('loadeddata', () => {
+        if (this.mode === 'video') Editor.renderPreview();
+      });
     },
 
     highlightTab() {
@@ -268,6 +291,7 @@
 
     async openVideo(file) {
       const token = ++this.loadToken;
+      this.stopPlayback();
       this.cleanupMedia();
 
       this.mode = 'video';
@@ -282,11 +306,11 @@
       };
       this.decodedFrames = null;
       this.result = null;
+      this.activeTab = 'transform';
+      Editor.resetForNewMedia();
 
       this.els.outputCard.style.display = 'none';
       this.els.trimCard.style.display = 'block';
-      this.els.video.style.display = 'block';
-      this.els.canvas.style.display = 'none';
       this.els.badge.textContent = 'Loading video...';
       this.els.generateBtn.disabled = true;
 
@@ -302,14 +326,12 @@
       try {
         await new Promise((resolve, reject) => {
           if (v.readyState >= 1 && v.videoWidth) return resolve();
-
           const onMeta = () => { cleanup(); resolve(); };
           const onErr = () => { cleanup(); reject(new Error('Video load failed')); };
           const cleanup = () => {
             v.removeEventListener('loadedmetadata', onMeta);
             v.removeEventListener('error', onErr);
           };
-
           v.addEventListener('loadedmetadata', onMeta);
           v.addEventListener('error', onErr);
           setTimeout(() => { cleanup(); reject(new Error('Video metadata timeout')); }, 15000);
@@ -320,14 +342,10 @@
         const width = v.videoWidth;
         const height = v.videoHeight;
         const duration = isFinite(v.duration) ? v.duration : 0;
-
         if (!width || !height || !duration) throw new Error('Invalid video metadata');
 
         let fps = 24;
-        try {
-          fps = await Engine.probeVideoFps(v);
-        } catch (e) {}
-
+        try { fps = await Engine.probeVideoFps(v); } catch (e) {}
         if (token !== this.loadToken) return;
 
         this.media.width = width;
@@ -349,7 +367,16 @@
           fps,
           duration,
           startSec: 0,
-          endSec: Math.min(Math.max(0.5, 2), duration),
+          endSec: Math.min(duration, 2),
+          onScrub: (t) => this.seekVideoTo(t),
+          onLoopPreview: (active) => {
+            if (active) {
+              this.playing = false;
+              this.startVideoRangeLoop();
+            } else {
+              this.stopPlayback();
+            }
+          },
           onChange: (r) => {
             this.trimState = r;
             this.computeEstimate();
@@ -358,13 +385,14 @@
 
         this.trimTimeline.setDuration(duration, fps);
         const defEnd = Math.min(duration, Math.max(0.5, Math.min(2, duration)));
-        this.trimTimeline.setRange(0, defEnd);
+        this.trimTimeline.setRange(0, defEnd, false);
         this.trimState = this.trimTimeline.getRange();
 
         Editor.init(this);
-        Editor.pushHistory();
         this.highlightTab();
         Tools.render(this.activeTab);
+        Editor.renderPreview();
+        this.refreshInteractiveLayer();
         this.computeEstimate();
         this.els.generateBtn.disabled = false;
       } catch (err) {
@@ -376,6 +404,7 @@
 
     async openGif(file, intent = 'editor') {
       const token = ++this.loadToken;
+      this.stopPlayback();
       this.cleanupMedia();
 
       this.mode = 'gif';
@@ -389,17 +418,16 @@
         fps: 10
       };
       this.result = null;
+      this.activeTab = 'transform';
+      Editor.resetForNewMedia();
 
       this.els.outputCard.style.display = 'none';
-      this.els.video.style.display = 'none';
-      this.els.canvas.style.display = 'block';
       this.els.badge.textContent = 'Decoding GIF frames...';
       this.els.generateBtn.disabled = true;
 
       try {
         const decoded = await Engine.decodeGif(file);
         if (token !== this.loadToken) return;
-
         if (!decoded || !decoded.frames || !decoded.frames.length || !decoded.width || !decoded.height) {
           throw new Error('Invalid or empty GIF');
         }
@@ -431,10 +459,10 @@
         this.els.trimCard.style.display = 'none';
 
         Editor.init(this);
-        Editor.pushHistory();
-        Editor.renderPreview();
         this.highlightTab();
         Tools.render(this.activeTab);
+        Editor.renderPreview();
+        this.refreshInteractiveLayer();
         this.computeEstimate();
         this.els.generateBtn.disabled = false;
       } catch (err) {
@@ -444,26 +472,267 @@
       }
     },
 
-    togglePlay() {
-      if (this.mode === 'video') {
-        const v = this.els.video;
-        if (v.paused) {
-          v.play().catch(() => {});
-          this.els.playToggle.textContent = '⏸';
-        } else {
-          v.pause();
-          this.els.playToggle.textContent = '▶';
-        }
-      } else {
-        this.isPlaying = !this.isPlaying;
-        this.els.playToggle.textContent = this.isPlaying ? '⏸' : '▶';
-        if (this.isPlaying) {
-          Editor.renderPreview();
-          Editor.startPlaybackLoop();
-        } else {
-          Editor.stopPlaybackLoop();
-        }
+    seekVideoTo(t) {
+      if (this.mode !== 'video' || !this.els.video) return;
+      const v = this.els.video;
+      const maxT = Math.max(0, (this.media?.duration || 0) - 0.02);
+      const target = Math.max(0, Math.min(maxT, t));
+      try {
+        v.currentTime = target;
+      } catch (e) {}
+      if (this.playing) {
+        this.els.video.pause();
+        this.playing = false;
+        this.updatePlayButton();
+        this.trimTimeline?.setPlaying(false);
       }
+      // Render on next frame after seek
+      requestAnimationFrame(() => {
+        Editor.renderPreview();
+        this.trimTimeline?.setPlayhead(target);
+      });
+    },
+
+    updatePlayButton() {
+      if (this.els.playToggle) {
+        this.els.playToggle.textContent = this.playing ? '⏸' : '▶';
+      }
+    },
+
+    togglePlay() {
+      if (this.playing) {
+        this.stopPlayback();
+        Editor.renderPreview();
+        this.refreshInteractiveLayer();
+        return;
+      }
+      if (this.mode === 'video') {
+        this.startVideoRangeLoop();
+      } else if (this.mode === 'gif') {
+        this.startGifLoop();
+      }
+    },
+
+    async startVideoRangeLoop() {
+      if (this.mode !== 'video' || !this.els.video) return;
+      const st = Editor.state || Editor.defaultEditState();
+
+      // If reverse or boomerang requested, use captured low-res preview frames for smooth live reverse/boomerang
+      if (st.reverse || st.boomerang) {
+        this.playing = true;
+        this.updatePlayButton();
+        this.trimTimeline?.setPlaying(true);
+        this.refreshInteractiveLayer();
+        try {
+          if (!this._reversePreviewCache) {
+            const range = this.trimTimeline ? this.trimTimeline.getRange() : this.trimState;
+            const dur = Math.min(8, Math.max(0.2, range.endSec - range.startSec));
+            const start = range.startSec;
+            const end = Math.min(range.endSec, start + dur);
+            this.els.playToggle.textContent = '⏳';
+            const captured = await this.captureLowResPreviewFrames(start, end, 12);
+            if (captured && captured.frames.length) {
+              this._reversePreviewCache = captured.frames;
+            }
+          }
+          if (this.playing && this._reversePreviewCache) {
+            this._playFramesLoop(this._reversePreviewCache, st);
+            return;
+          }
+        } catch (e) {}
+      }
+
+      // Normal forward loop using video element
+      const v = this.els.video;
+      const range = this.trimTimeline ? this.trimTimeline.getRange() : this.trimState;
+      const start = range.startSec;
+      const end = Math.max(start + 0.05, range.endSec);
+
+      if (v.currentTime < start || v.currentTime >= end - 0.02) {
+        v.currentTime = start;
+      }
+      try { v.playbackRate = Math.max(0.25, Math.min(4, Number(st.speed) || 1)); } catch (e) {}
+
+      this.playing = true;
+      this.updatePlayButton();
+      this.trimTimeline?.setPlaying(true);
+      this.refreshInteractiveLayer();
+
+      try { await v.play(); } catch (e) {}
+
+      const step = () => {
+        if (!this.playing || this.mode !== 'video') return;
+        const cur = v.currentTime;
+        if (cur >= end - 0.025 || cur < start - 0.15) {
+          try { v.currentTime = start; } catch (e) {}
+        }
+        this.trimTimeline?.setPlayhead(cur);
+        Editor.renderPreview({ forceUncropped: false });
+        this._raf = requestAnimationFrame(step);
+      };
+      this._raf = requestAnimationFrame(step);
+    },
+
+    async captureLowResPreviewFrames(startSec, endSec, fps = 12) {
+      if (this.mode !== 'video' || !this.media?.file) return null;
+      const v = this.els.video;
+      const wasTime = v.currentTime;
+      const w = this.media.width, h = this.media.height;
+      const maxSide = 420;
+      const scale = Math.min(1, maxSide / Math.max(w, h));
+      const pw = Math.max(2, Math.round(w * scale));
+      const ph = Math.max(2, Math.round(h * scale));
+
+      const canvas = document.createElement('canvas');
+      canvas.width = pw;
+      canvas.height = ph;
+      const ctx = canvas.getContext('2d', { willReadFrequently: true });
+
+      const total = Math.max(2, Math.min(120, Math.round((endSec - startSec) * fps)));
+      const frames = [];
+
+      const seekTo = (sec) => new Promise((resolve) => {
+        let done = false;
+        const finish = () => { if (!done) { done = true; v.removeEventListener('seeked', finish); resolve(); } };
+        v.addEventListener('seeked', finish);
+        try { v.currentTime = Math.max(0, Math.min(this.media.duration - 0.02, sec)); } catch (e) { finish(); }
+        setTimeout(finish, 300);
+      });
+
+      const wasPaused = v.paused;
+      try { v.pause(); } catch (e) {}
+
+      for (let i = 0; i < total; i++) {
+        const t = startSec + ((endSec - startSec) * i) / Math.max(1, total - 1);
+        await seekTo(t);
+        ctx.drawImage(v, 0, 0, pw, ph);
+        const id = ctx.getImageData(0, 0, pw, ph);
+        frames.push({
+          index: i,
+          rgba: new Uint8ClampedArray(id.data),
+          width: pw,
+          height: ph,
+          delayCS: Math.max(2, Math.round(100 / fps)),
+          srcW: w,
+          srcH: h
+        });
+      }
+
+      try { v.currentTime = wasTime; if (!wasPaused) v.play().catch(() => {}); } catch (e) {}
+      return { frames };
+    },
+
+    _playFramesLoop(frames, st) {
+      this.stopPlaybackInternal();
+      this.playing = true;
+      this.updatePlayButton();
+      let order = frames.slice();
+      if (st.reverse) order.reverse();
+
+      const buildSequence = () => {
+        if (st.boomerang) {
+          return order.concat(order.slice(0, -1).reverse());
+        }
+        return order;
+      };
+      const seq = buildSequence();
+      const speed = Math.max(0.25, Number(st.speed) || 1);
+      let idx = 0;
+      let last = performance.now();
+
+      const tick = (now) => {
+        if (!this.playing) return;
+        const frame = seq[idx % seq.length];
+        const delay = Math.max(20, ((frame.delayCS || 8) * 10) / speed);
+        if (now - last >= delay) {
+          last = now;
+          idx++;
+          // Render low-res frame scaled to media dimensions via Editor live render
+          const srcCanvas = this._scratchSrc || document.createElement('canvas');
+          this._scratchSrc = srcCanvas;
+          srcCanvas.width = frame.width;
+          srcCanvas.height = frame.height;
+          srcCanvas.getContext('2d').putImageData(
+            new ImageData(new Uint8ClampedArray(frame.rgba), frame.width, frame.height),
+            0,
+            0
+          );
+          Editor.renderToCanvas(this.canvas, srcCanvas, frame.width, frame.height, { forceUncropped: false });
+        }
+        this._raf = requestAnimationFrame(tick);
+      };
+      this._raf = requestAnimationFrame(tick);
+    },
+
+    startGifLoop() {
+      if (this.mode !== 'gif' || !this.decodedFrames?.length) return;
+      this.stopPlaybackInternal();
+      this.playing = true;
+      this.updatePlayButton();
+      this.refreshInteractiveLayer();
+
+      const st = Editor.state || Editor.defaultEditState();
+      let baseOrder = (st.frameOrder && st.frameOrder.length)
+        ? st.frameOrder.map(i => this.decodedFrames[i]).filter(Boolean)
+        : this.decodedFrames.slice();
+
+      if (st.reverse) baseOrder = baseOrder.slice().reverse();
+      const seq = st.boomerang
+        ? baseOrder.concat(baseOrder.slice(0, -1).reverse())
+        : baseOrder;
+
+      if (!seq.length) return;
+      const speed = Math.max(0.25, Number(st.speed) || 1);
+      let idx = 0;
+      let last = performance.now();
+
+      const tick = (now) => {
+        if (!this.playing) return;
+        const f = seq[idx % seq.length];
+        const delay = Math.max(20, ((f.delayCS || 4) * 10) / speed);
+        if (now - last >= delay) {
+          last = now;
+          this.currentFrameIndex = (idx % seq.length);
+          idx++;
+          // Render directly from seq[idx]
+          const cur = seq[(idx - 1) % seq.length];
+          const srcCanvas = this._scratchSrc || document.createElement('canvas');
+          this._scratchSrc = srcCanvas;
+          srcCanvas.width = cur.width;
+          srcCanvas.height = cur.height;
+          srcCanvas.getContext('2d').putImageData(
+            new ImageData(new Uint8ClampedArray(cur.rgba), cur.width, cur.height),
+            0,
+            0
+          );
+          Editor.renderToCanvas(this.canvas, srcCanvas, cur.width, cur.height, { forceUncropped: false });
+          this.updateFrameBadge();
+        }
+        this._raf = requestAnimationFrame(tick);
+      };
+      this._raf = requestAnimationFrame(tick);
+    },
+
+    stopPlaybackInternal() {
+      if (this._raf) cancelAnimationFrame(this._raf);
+      this._raf = 0;
+      this.playing = false;
+      if (this.mode === 'video' && this.els.video) {
+        try { this.els.video.pause(); } catch (e) {}
+      }
+      this.updatePlayButton();
+      this.trimTimeline?.setPlaying(false);
+    },
+
+    stopPlayback() {
+      this.stopPlaybackInternal();
+      this._reversePreviewCache = null;
+    },
+
+    restartPlaybackIfNeeded() {
+      if (!this.playing) return;
+      this.stopPlayback();
+      this.togglePlay();
     },
 
     updateFrameBadge() {
@@ -481,14 +750,280 @@
       Tools.render(this.activeTab);
     },
 
+    // ---------------- Interactive Overlay Layer (Manual Crop / PanZoom / Sticker Drag / Redact Draw) ----------------
+    refreshInteractiveLayer() {
+      const layer = this.interactiveLayer;
+      if (!layer) return;
+      layer.innerHTML = '';
+
+      const Ed = Editor;
+      const st = Ed.state;
+      if (!st) return;
+
+      // In GIF mode, trim card hidden; still allow live editing on canvas
+
+      if (this.activeTab === 'transform' && Ed.uiMode === 'crop' && !this.playing) {
+        // Crop box overlay
+        const crop = st.crop || { x: 0, y: 0, w: 1, h: 1 };
+        const box = document.createElement('div');
+        box.style.cssText = `position:absolute;left:${crop.x * 100}%;top:${crop.y * 100}%;width:${crop.w * 100}%;height:${crop.h * 100}%;border:2px solid #ff2a85;box-sizing:border-box;box-shadow:0 0 0 9999px rgba(0,0,0,0.55);pointer-events:auto;touch-action:none;cursor:move;z-index:3;`;
+        box.innerHTML = `
+          <div style="position:absolute;left:33.33%;top:0;bottom:0;width:1px;background:rgba(255,255,255,0.35);pointer-events:none"></div>
+          <div style="position:absolute;left:66.66%;top:0;bottom:0;width:1px;background:rgba(255,255,255,0.35);pointer-events:none"></div>
+          <div style="position:absolute;top:33.33%;left:0;right:0;height:1px;background:rgba(255,255,255,0.35);pointer-events:none"></div>
+          <div style="position:absolute;top:66.66%;left:0;right:0;height:1px;background:rgba(255,255,255,0.35);pointer-events:none"></div>
+        `;
+
+        const handles = ['nw', 'n', 'ne', 'e', 'se', 's', 'sw', 'w'];
+        handles.forEach(h => {
+          const hd = document.createElement('div');
+          const size = 22;
+          let css = 'position:absolute;width:14px;height:14px;background:#7b2ff7;border:2px solid #fff;border-radius:4px;touch-action:none;z-index:5;';
+          if (h === 'nw') css += 'left:-7px;top:-7px;cursor:nwse-resize;';
+          if (h === 'n') css += 'left:50%;top:-7px;transform:translateX(-50%);cursor:ns-resize;';
+          if (h === 'ne') css += 'right:-7px;top:-7px;cursor:nesw-resize;';
+          if (h === 'e') css += 'right:-7px;top:50%;transform:translateY(-50%);cursor:ew-resize;';
+          if (h === 'se') css += 'right:-7px;bottom:-7px;cursor:nwse-resize;';
+          if (h === 's') css += 'left:50%;bottom:-7px;transform:translateX(-50%);cursor:ns-resize;';
+          if (h === 'sw') css += 'left:-7px;bottom:-7px;cursor:nesw-resize;';
+          if (h === 'w') css += 'left:-7px;top:50%;transform:translateY(-50%);cursor:ew-resize;';
+          hd.style.cssText = css;
+          hd.dataset.handle = h;
+          hd.addEventListener('pointerdown', (e) => {
+            e.stopPropagation();
+            e.preventDefault();
+            const startX = e.clientX, startY = e.clientY;
+            const rect = layer.getBoundingClientRect();
+            const orig = { ...st.crop };
+            const move = (ev) => {
+              const dx = (ev.clientX - startX) / rect.width;
+              const dy = (ev.clientY - startY) / rect.height;
+              let { x, y, w, h: ch } = orig;
+              let nx = x, ny = y, nw = w, nh = ch;
+
+              if (h.includes('w')) { nx = Math.min(x + dx, x + w - 0.05); nw = w + (x - nx); }
+              if (h.includes('e')) { nw = Math.max(0.05, Math.min(1 - x, w + dx)); }
+              if (h.includes('n')) { ny = Math.min(y + dy, y + ch - 0.05); nh = ch + (y - ny); }
+              if (h.includes('s')) { nh = Math.max(0.05, Math.min(1 - y, ch + dy)); }
+
+              nx = Math.max(0, Math.min(1 - 0.05, nx));
+              ny = Math.max(0, Math.min(1 - 0.05, ny));
+              nw = Math.max(0.05, Math.min(1 - nx, nw));
+              nh = Math.max(0.05, Math.min(1 - ny, nh));
+
+              // Aspect lock if chosen
+              if (st.aspect && st.aspect !== 'free') {
+                const media = this.media || { width: 1, height: 1 };
+                const parts = st.aspect.split(':').map(Number);
+                const ratio = parts[0] / parts[1];
+                const srcRatio = media.width / media.height;
+                const targetNormWOverH = ratio / srcRatio; // normalized w/h ratio
+                if (h.includes('e') || h.includes('w')) {
+                  nh = Math.max(0.05, Math.min(1 - ny, nw / targetNormWOverH));
+                } else if (h.includes('n') || h.includes('s')) {
+                  nw = Math.max(0.05, Math.min(1 - nx, nh * targetNormWOverH));
+                }
+              }
+
+              st.crop = { x: nx, y: ny, w: nw, h: nh };
+              Ed.renderPreview();
+              this.computeEstimate();
+              // update box directly for smooth drag
+              box.style.left = (nx * 100) + '%';
+              box.style.top = (ny * 100) + '%';
+              box.style.width = (nw * 100) + '%';
+              box.style.height = (nh * 100) + '%';
+            };
+            const up = () => {
+              window.removeEventListener('pointermove', move);
+              window.removeEventListener('pointerup', up);
+              window.removeEventListener('pointercancel', up);
+              Ed.pushHistory();
+              this.refreshToolPanel();
+              this.refreshInteractiveLayer();
+            };
+            window.addEventListener('pointermove', move);
+            window.addEventListener('pointerup', up);
+            window.addEventListener('pointercancel', up);
+          });
+          box.appendChild(hd);
+        });
+
+        // Drag inside box to move crop
+        box.addEventListener('pointerdown', (e) => {
+          if (e.target !== box) return;
+          e.preventDefault();
+          e.stopPropagation();
+          const startX = e.clientX, startY = e.clientY;
+          const rect = layer.getBoundingClientRect();
+          const orig = { ...st.crop };
+          const move = (ev) => {
+            const dx = (ev.clientX - startX) / rect.width;
+            const dy = (ev.clientY - startY) / rect.height;
+            const nx = Math.max(0, Math.min(1 - orig.w, orig.x + dx));
+            const ny = Math.max(0, Math.min(1 - orig.h, orig.y + dy));
+            st.crop = { x: nx, y: ny, w: orig.w, h: orig.h };
+            box.style.left = (nx * 100) + '%';
+            box.style.top = (ny * 100) + '%';
+            Ed.renderPreview();
+            this.computeEstimate();
+          };
+          const up = () => {
+            window.removeEventListener('pointermove', move);
+            window.removeEventListener('pointerup', up);
+            window.removeEventListener('pointercancel', up);
+            Ed.pushHistory();
+            this.refreshToolPanel();
+            this.refreshInteractiveLayer();
+          };
+          window.addEventListener('pointermove', move);
+          window.addEventListener('pointerup', up);
+          window.addEventListener('pointercancel', up);
+        });
+
+        layer.appendChild(box);
+        return;
+      }
+
+      if (this.activeTab === 'transform' && Ed.uiMode === 'panzoom' && !this.playing) {
+        // Drag to pan + wheel/pinch zoom live
+        layer.style.cursor = 'grab';
+        const onDown = (e) => {
+          e.preventDefault();
+          const startX = e.clientX, startY = e.clientY;
+          const rect = layer.getBoundingClientRect();
+          const origPanX = st.panX || 0;
+          const origPanY = st.panY || 0;
+          const zoom = st.zoom || 1;
+          const move = (ev) => {
+            const dx = (ev.clientX - startX) / rect.width;
+            const dy = (ev.clientY - startY) / rect.height;
+            st.panX = Math.max(-1, Math.min(1, origPanX + dx * zoom));
+            st.panY = Math.max(-1, Math.min(1, origPanY + dy * zoom));
+            Ed.renderPreview();
+          };
+          const up = () => {
+            window.removeEventListener('pointermove', move);
+            window.removeEventListener('pointerup', up);
+            window.removeEventListener('pointercancel', up);
+            Ed.pushHistory();
+            this.refreshToolPanel();
+          };
+          window.addEventListener('pointermove', move);
+          window.addEventListener('pointerup', up);
+          window.addEventListener('pointercancel', up);
+        };
+        layer.addEventListener('pointerdown', onDown);
+        layer.addEventListener('wheel', (e) => {
+          e.preventDefault();
+          const factor = e.deltaY < 0 ? 1.08 : 0.92;
+          st.zoom = Math.max(1, Math.min(4, (st.zoom || 1) * factor));
+          Ed.renderPreview();
+          this.refreshToolPanel();
+        }, { passive: false });
+        return;
+      }
+
+      if (this.activeTab === 'overlay' && !this.playing) {
+        const overlays = st.overlays || [];
+        overlays.forEach((ov) => {
+          const el = document.createElement('div');
+          const isSel = Ed.selectedOverlayId === ov.id;
+          el.style.cssText = `position:absolute;left:${(ov.x || 0.5) * 100}%;top:${(ov.y || 0.5) * 100}%;transform:translate(-50%,-50%);padding:4px 6px;border:1px ${isSel ? 'solid #00d2ff' : 'dashed rgba(255,255,255,0.4)'};border-radius:6px;background:${isSel ? 'rgba(0,210,255,0.12)' : 'transparent'};font-size:11px;color:#fff;pointer-events:auto;touch-action:none;cursor:move;white-space:nowrap;z-index:4;`;
+          el.textContent = ov.type === 'text' ? ov.text : '🖼️';
+          el.addEventListener('pointerdown', (e) => {
+            e.preventDefault();
+            e.stopPropagation();
+            Ed.selectedOverlayId = ov.id;
+            Ed.renderPreview();
+            this.refreshToolPanel();
+            const rect = layer.getBoundingClientRect();
+            const startX = e.clientX, startY = e.clientY;
+            const origX = ov.x || 0.5, origY = ov.y || 0.5;
+            const move = (ev) => {
+              ov.x = Math.max(0, Math.min(1, origX + (ev.clientX - startX) / rect.width));
+              ov.y = Math.max(0, Math.min(1, origY + (ev.clientY - startY) / rect.height));
+              el.style.left = (ov.x * 100) + '%';
+              el.style.top = (ov.y * 100) + '%';
+              Ed.renderPreview();
+            };
+            const up = () => {
+              window.removeEventListener('pointermove', move);
+              window.removeEventListener('pointerup', up);
+              window.removeEventListener('pointercancel', up);
+              Ed.pushHistory();
+              this.refreshInteractiveLayer();
+            };
+            window.addEventListener('pointermove', move);
+            window.addEventListener('pointerup', up);
+            window.addEventListener('pointercancel', up);
+          });
+          layer.appendChild(el);
+        });
+        return;
+      }
+
+      if (this.activeTab === 'redact' && !this.playing) {
+        // Allow drawing new redaction by dragging on layer
+        layer.style.cursor = 'crosshair';
+        layer.addEventListener('pointerdown', (e) => {
+          if (e.target !== layer) return;
+          e.preventDefault();
+          const rect = layer.getBoundingClientRect();
+          const x0 = (e.clientX - rect.left) / rect.width;
+          const y0 = (e.clientY - rect.top) / rect.height;
+          const modeSel = this.toolPanelEl?.querySelector('[data-redact-mode]');
+          const mode = modeSel ? modeSel.value : 'pixelate';
+
+          const ghost = document.createElement('div');
+          ghost.style.cssText = 'position:absolute;border:1.5px dashed #00d2ff;background:rgba(0,210,255,0.15);pointer-events:none;z-index:5';
+          layer.appendChild(ghost);
+
+          const move = (ev) => {
+            const x1 = Math.max(0, Math.min(1, (ev.clientX - rect.left) / rect.width));
+            const y1 = Math.max(0, Math.min(1, (ev.clientY - rect.top) / rect.height));
+            const x = Math.min(x0, x1), y = Math.min(y0, y1);
+            const w = Math.max(0.02, Math.abs(x1 - x0)), h = Math.max(0.02, Math.abs(y1 - y0));
+            ghost.style.left = (x * 100) + '%';
+            ghost.style.top = (y * 100) + '%';
+            ghost.style.width = (w * 100) + '%';
+            ghost.style.height = (h * 100) + '%';
+          };
+          const up = (ev) => {
+            window.removeEventListener('pointermove', move);
+            window.removeEventListener('pointerup', up);
+            window.removeEventListener('pointercancel', up);
+            const x1 = Math.max(0, Math.min(1, (ev.clientX - rect.left) / rect.width));
+            const y1 = Math.max(0, Math.min(1, (ev.clientY - rect.top) / rect.height));
+            const x = Math.min(x0, x1), y = Math.min(y0, y1);
+            const w = Math.abs(x1 - x0), h = Math.abs(y1 - y0);
+            ghost.remove();
+            if (w > 0.02 && h > 0.02) {
+              st.redactions = st.redactions || [];
+              st.redactions.push({ id: 'rd_' + Date.now(), mode, x, y, w, h });
+              Ed.pushHistory();
+              Ed.renderPreview();
+              this.refreshToolPanel();
+              this.refreshInteractiveLayer();
+            }
+          };
+          window.addEventListener('pointermove', move);
+          window.addEventListener('pointerup', up);
+          window.addEventListener('pointercancel', up);
+        });
+        return;
+      }
+    },
+
     syncOutputOptions() {
       const mode = this.els.resMode?.value || 'original';
-      let cap = 0;
-
+      let cap = this.output.resolutionCap || 0;
       if (mode === 'cap1080') cap = 1080;
       else if (mode === 'cap720') cap = 720;
       else if (mode === 'cap480') cap = 480;
-      else if (mode === 'custom') cap = Number(window.prompt('Max side in pixels (e.g. 1280):', '1280')) || 0;
+      else if (mode === 'custom') {
+        if (!cap) cap = Number(window.prompt('Max side in pixels (e.g. 1280):', '1280')) || 0;
+      } else if (mode === 'original') cap = 0;
 
       this.output.preserveOriginal = mode === 'original';
       this.output.resolutionCap = cap;
@@ -505,7 +1040,6 @@
       const crop = st.crop || { x: 0, y: 0, w: 1, h: 1 };
       w = Math.max(2, Math.round(w * crop.w));
       h = Math.max(2, Math.round(h * crop.h));
-
       if (st.rotate === 90 || st.rotate === 270) [w, h] = [h, w];
 
       if (this.output.resolutionCap > 0) {
@@ -522,7 +1056,7 @@
     computeEstimate() {
       if (!this.media) return;
       const dims = this.getEffectiveOutputDims();
-      let dur = this.mode === 'video' ? this.trimState.durationSec : this.media.duration;
+      let dur = this.mode === 'video' ? (this.trimState?.durationSec || 1) : this.media.duration;
       const st = Editor.state || Editor.defaultEditState();
       dur = Math.max(0.05, dur / Math.max(0.25, st.speed || 1));
       if (st.boomerang) dur *= 2;
@@ -548,11 +1082,13 @@
 
     async generate() {
       if (this.processing || !this.media) return;
+      this.stopPlayback();
       this.cancelProcessing();
       this.processing = true;
       this.syncOutputOptions();
-      const token = ++this.loadToken;
+      if (this.trimTimeline) this.trimState = this.trimTimeline.getRange();
 
+      const token = ++this.loadToken;
       this.els.progressWrap.style.display = 'block';
       this.els.outputCard.style.display = 'none';
       this.els.progressFill.style.width = '1%';
@@ -572,7 +1108,9 @@
         const Ed = Editor;
         const st = Ed.state;
 
-        const hasComplexEdits = st.rotate !== 0 || st.flipH || st.flipV || st.zoom !== 1 ||
+        const hasComplexEdits =
+          st.rotate !== 0 || st.flipH || st.flipV || st.zoom !== 1 ||
+          st.panX !== 0 || st.panY !== 0 ||
           st.speed !== 1 || st.reverse || st.boomerang ||
           (st.filters && Object.values(st.filters).some(v => v !== 100 && v !== 0)) ||
           (st.overlays && st.overlays.length) ||
@@ -761,12 +1299,11 @@
     },
 
     cleanupMedia() {
+      this.stopPlayback();
       if (this.trimTimeline) {
         this.trimTimeline.destroy();
         this.trimTimeline = null;
-      }
-      Editor.stopPlaybackLoop();
-
+}
       if (this._objectUrl) {
         try { URL.revokeObjectURL(this._objectUrl); } catch (e) {}
         this._objectUrl = null;
@@ -783,8 +1320,9 @@
         } catch (e) {}
       }
       this.decodedFrames = null;
-      this.isPlaying = false;
+      this._reversePreviewCache = null;
       this.processing = false;
+      if (this.interactiveLayer) this.interactiveLayer.innerHTML = '';
     }
   };
 
