@@ -764,3 +764,13 @@ input[type=range]::-webkit-slider-thumb{
 @media (min-width:541px){
   body{padding-top:24px}
 }
+/* GifsLab live interactive stage */
+.ws-stage {
+  user-select: none;
+}
+[data-ws-interactive-layer] {
+  user-select: none;
+}
+[data-ws-interactive-layer] > div {
+  will-change: left, top, width, height;
+}
